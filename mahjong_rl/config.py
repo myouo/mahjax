@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Tuple
+from typing import Literal, Optional, Tuple
 
 # Tenhou 4-player Phoenix 7-dan placement points (default eval/core benchmark)
 TENHOU_RANK_POINTS: Tuple[int, int, int, int] = (90, 45, 0, -135)
@@ -14,12 +14,13 @@ DEFAULT_UMA_10_30: Tuple[int, int, int, int] = (300, 100, -100, -300)
 class ModelConfig:
     """36x Algebraically Equivariant Sovereign-Mahjong V6 Backbone & Head config."""
 
-    num_blocks: int = 4               # SuitBlocked + Cross-Suit Sanshoku residual blocks
-    channels: int = 128               # Backbone spatial width (~5.2M at 6x160 or lean 4x128)
-    river_dim: int = 32               # Per-player CausalRiverScatterEncoder width (4 * 32 = 128ch)
-    attn_heads: int = 4               # Top 34-token equivariant Multi-Head Self-Attention
+    num_blocks: int = 4  # SuitBlocked + Cross-Suit Sanshoku residual blocks
+    channels: int = 128  # Backbone spatial width (~5.2M at 6x160 or lean 4x128)
+    river_dim: int = 32  # Per-player CausalRiverScatterEncoder width (4 * 32 = 128ch)
+    attn_heads: int = 4  # Top 34-token equivariant Multi-Head Self-Attention
     se_reduction: int = 4
     global_hidden_dim: int = 128
+    value_hidden_dim: int = 128  # public rank/value head hidden width
     num_actions: int = 87
     # Bounded strictly-positive physics residual gates: beta = beta_max * sigmoid(raw)
     beta_risk_max: float = 3.0
@@ -42,8 +43,8 @@ class BeliefConfig:
     score_bin_loss_coef: float = 0.30
     call_threat_loss_coef: float = 0.15
     tenpai_loss_coef: float = 0.05
-    ema_tau: float = 1e-4             # Quasi-static EMA smoothing for B_EMA
-    utility_dropout: float = 0.20     # Bayesian fallback to w_table + is_known=0
+    ema_tau: float = 1e-4  # Quasi-static EMA smoothing for B_EMA
+    utility_dropout: float = 0.20  # Bayesian fallback to w_table + is_known=0
     lr: float = 2e-4
     weight_decay: float = 5e-4
     grad_clip_norm: float = 0.3
@@ -59,8 +60,8 @@ class GRPConfig:
     hidden_dim: int = 128
     num_layers: int = 3
     sinkhorn_iters: int = 50
-    tau_prior: float = 1.5            # Temperature scaling when injected as Oracle residual
-    ema_tau: float = 1e-4             # Slow GRP_EMA for TD anchoring only (input stays frozen!)
+    tau_prior: float = 1.5  # Temperature scaling when injected as Oracle residual
+    ema_tau: float = 1e-4  # Slow GRP_EMA for TD anchoring only (input stays frozen!)
     lr: float = 3e-4
     batch_size: int = 1024
     num_epochs: int = 10
@@ -95,8 +96,8 @@ class RNaDConfig:
     """P3 Clean Unbiased Asymmetric PPO + R-NaD + Triple-Armor Safety Shield + PFSP."""
 
     # Dual-rate Simplex TD(lambda): exact round-end GRP evaluation (no intra-round or cross-round noise)
-    lambda_intra: float = 1.0         # 1.0 = exact round-horizon return (no intra-round Oracle bootstrapping)
-    lambda_inter: float = 0.0         # 0.0 = exact round-end GRP_EMA(s_{rend+1}) / terminal rank
+    lambda_intra: float = 1.0  # 1.0 = exact round-horizon return (no intra-round Oracle bootstrapping)
+    lambda_inter: float = 0.0  # 0.0 = exact round-end GRP_EMA(s_{rend+1}) / terminal rank
     mask_unterminated_tail: bool = True  # Exclude truncated rollout-tail rounds from policy/critic updates
 
     # Running-RMS advantage scaling (NO mean subtraction, active_mask only)
@@ -106,13 +107,36 @@ class RNaDConfig:
     # PPO-Clip + R-NaD KL Magnet (outer_reset_steps=0 keeps permanent BC anchor)
     clip_eps: float = 0.20
     alpha_rnad: float = 0.12
-    outer_reset_steps: int = 0        # 0 = permanent BC anchor; >0 resets rho_base periodically
-    pfsp_snapshot_interval: int = 200 # Snapshot interval into PFSP/outer pool when outer_reset_steps=0
-    reset_warmup_steps: int = 30      # Short LR warmup at Phase-2 entry / after outer reset
+    outer_reset_steps: int = 0  # 0 = permanent BC anchor; >0 resets rho_base periodically
+    pfsp_snapshot_interval: int = 200  # Snapshot interval into PFSP/outer pool when outer_reset_steps=0
+    reset_warmup_steps: int = 30  # Short LR warmup at Phase-2 entry / after outer reset
     # Dual-anchor entropy floor on rho_{k+1} = (1 - mix_bc - mix_u)*rho_base + mix_bc*pi_bc + mix_u*U_legal
     rho_mix_bc: float = 0.10
     rho_mix_uniform: float = 0.005
     entropy_coef: float = 0.002
+
+    # Public true-return value path (Stage 1). Opt-in so the legacy tests/path stay
+    # available; the new runner (run_local_rl --public-value) sets this True.
+    use_public_value: bool = False
+    # Fallback if the public rank head cannot beat the GRP gate: use the frozen
+    # public GRP table prior as the non-terminal bootstrap target.  The online
+    # rank head remains the value baseline and is still trained to the terminal /
+    # GRP targets.  Default False (target-head bootstrap).
+    grp_bootstrap_target: bool = False
+    # Standard true-return advantage: turn-based GAE(gamma=1, lambda=0.95) on the
+    # exact terminal utility, using the public v_me as the baseline.  Replaces the
+    # round-horizon TD residual as the policy advantage; the distribution target
+    # is still used for the rank CE.
+    use_gae_advantage: bool = False
+    gamma: float = 1.0
+    gae_lambda: float = 0.95
+    value_coef: float = 0.5
+    rank_coef: float = 0.1
+    value_target_tau: float = 0.005
+    alpha_rnad_start: float = 0.12
+    alpha_rnad_end: float = 0.0
+    entropy_coef_start: float = 0.002
+    entropy_coef_end: float = 0.0
 
     # Triple-Armor Softened Support-Set Safety Shield
     bc_soft_temp: float = 1.8
@@ -137,6 +161,9 @@ class RNaDConfig:
     opp_temperature: float = 0.35
     pfsp_pool_size: int = 8
     utility_dropout: float = 0.20
+    # PSRO column best response: the three opponent seats learn (one frozen candidate
+    # seat) instead of the default one learning candidate seat. Used by run_psro.
+    psro_column_br: bool = False
 
     # Phase 1 frozen-policy warmup & Oracle readiness gates before unlocking policy updates
     # (`warmup_ece_gate` & `warmup_auc_gate` are Phase 0 GRP/Belief validation gates kept for config compatibility)
@@ -171,6 +198,11 @@ class BCConfig:
     grad_clip_norm: float = 1.0
     suit_augment: bool = True
     utility_dropout: float = 0.30
+    rank_coef: float = 0.10  # public rank/value head supervised warm-start
+    # Distill the frozen public GRP rank distribution into the public rank head.
+    # The local head (CE ~1.34) is worse than the GRP (CE ~1.10-1.14); this term
+    # makes the head at least reproduce the GRP's public table prior.
+    grp_distill_coef: float = 0.50
     seed: int = 0
 
 
@@ -190,22 +222,30 @@ class RLConfig:
     # Single-GPU scaled rollout & optimization (B=32, T=256 -> 8192 transitions/update)
     num_envs: int = 32
     num_steps: int = 256
-    num_updates: int = 12000          # ~49.2M env steps = 10 complete R-NaD outer epochs
+    num_updates: int = 12000  # 32 * 256 * 12000 = 98.3M env steps (10 outer epochs of 9.8M)
     update_epochs: int = 2
-    minibatch_size: int = 1024        # Micro-batch sized for <0.5GB dynamic activations
+    minibatch_size: int = 1024  # Micro-batch sized for <0.5GB dynamic activations
     seed: int = 0
 
 
 @dataclass(frozen=True)
 class EvalConfig:
-    """Fixed-wall Duplicate 1v3 evaluation configuration."""
+    """Fixed-wall Duplicate 1v3 evaluation configuration.
+
+    `rule_name` is the Tenhou/M-League rule used for both the policy input and scoring.
+    If `rank_points` is None, the rule's official raw points are used (7d=(90,45,0,-135),
+    10d=(90,45,0,-180)); pass explicit `rank_points` only for a clearly named custom scale.
+    The raw null (10d = -11.25) and the normalized (raw-null)/spread are reported separately.
+    """
 
     env_name: Literal["red_4p", "no_red_4p"] = "red_4p"
     round_mode: Literal["single", "east", "half"] = "half"
-    num_walls: int = 250              # Total games = 4 * num_walls
-    max_steps: int = 2400             # Hard cap; the on-device while-loop exits as soon as all lanes finish
-    rank_points: Tuple[float, float, float, float] = (90.0, 45.0, 0.0, -135.0)
+    num_walls: int = 250  # Total games = 4 * num_walls
+    max_steps: int = 2400  # Hard cap; the on-device while-loop exits as soon as all lanes finish
+    rule_name: str = "7d"
+    rank_points: Optional[Tuple[float, float, float, float]] = None
     seed: int = 42
+    greedy: bool = True  # evaluation actor mode; sample mode uses the policy
 
 
 def make_dev_6gb_config() -> RLConfig:

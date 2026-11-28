@@ -87,8 +87,14 @@ def test_v6_full_pipeline_end_to_end_smoke(tmp_path):
 
     small_model = ModelConfig(num_blocks=1, channels=32, river_dim=8, attn_heads=4, global_hidden_dim=32)
     small_belief = BeliefConfig(
-        num_blocks=1, channels=32, river_dim=8, attn_heads=4, global_hidden_dim=32,
-        batch_size=64, num_epochs=1, seed=0,
+        num_blocks=1,
+        channels=32,
+        river_dim=8,
+        attn_heads=4,
+        global_hidden_dim=32,
+        batch_size=64,
+        num_epochs=1,
+        seed=0,
     )
     small_grp = GRPConfig(hidden_dim=32, num_layers=2, batch_size=64, num_epochs=1)
     small_oracle = OracleConfig(num_blocks=1, channels=32, attn_heads=4, global_hidden_dim=32)
@@ -154,6 +160,55 @@ def test_v6_full_pipeline_end_to_end_smoke(tmp_path):
         assert np.isfinite(row["policy_loss"])
         assert row["oracle_birkhoff_err"] < 1e-3
 
+    # 5b. V7 public-value + PSRO column-BR smoke: three learning opponent seats
+    # vs one frozen candidate sampled from the opponent pool.  This exercises
+    # the column mask, the public rank/value head, and the true-return targets.
+    col_cfg = RLConfig(
+        round_mode="single",
+        model=small_model,
+        belief=small_belief,
+        grp=small_grp,
+        oracle=small_oracle,
+        rnad=RNaDConfig(
+            use_public_value=True,
+            use_gae_advantage=True,
+            grp_bootstrap_target=True,
+            psro_column_br=True,
+            pfsp_frac=1.0,
+            mask_unterminated_tail=False,
+            ron_k_max=128,
+            warmup_updates=0,
+            audit_interval=1,
+            min_policy_entropy=0.0,
+            max_p_riichi_legal=1.0,
+            safe_snapshot_max_p_riichi=1.0,
+            shield_lambda_start=0.0,
+            shield_lambda_end=0.0,
+        ),
+        num_envs=4,
+        num_steps=8,
+        num_updates=1,
+        update_epochs=1,
+        minibatch_size=32,
+        seed=0,
+    )
+    col_res = train_rl_v6(
+        col_cfg,
+        policy_params_init=bc_params,
+        belief_params_init=b_params,
+        belief_t_cal=t_cal,
+        grp_params_init=g_params,
+        enable_self_healing=False,
+        opponent_pool=[bc_params],
+        opponent_meta=np.array([1.0], dtype=np.float64),
+        verbose=False,
+    )
+    assert len(col_res.history) == 1
+    col_row = col_res.history[0]
+    assert np.isfinite(col_row["policy_loss"])
+    assert np.isfinite(col_row["value_loss"])
+    assert np.isfinite(col_row["rank_ce"])
+
     # 6. Phase 3: Offline Behavioral-Space Self-Distillation (SD-TAP)
     deploy_model, deploy_params, dt_hist = distill_sdtap(
         shards,
@@ -171,16 +226,22 @@ def test_v6_full_pipeline_end_to_end_smoke(tmp_path):
 
     # 7. Deployment Bridge + Zero-Shot Rule Switching (Phoenix 10d vs M-League) + Duplicate 1v3
     actor_10d = make_v6_policy_actor(
-        deploy_model, deploy_params,
-        rl_res.belief_model, rl_res.belief_ema_params,
-        rl_res.grp_model, rl_res.grp_base_params,
+        deploy_model,
+        deploy_params,
+        rl_res.belief_model,
+        rl_res.belief_ema_params,
+        rl_res.grp_model,
+        rl_res.grp_base_params,
         w_rule=W_PHOENIX_10D,
         belief_t_cal=t_cal,
     )
     actor_ml = make_v6_policy_actor(
-        deploy_model, deploy_params,
-        rl_res.belief_model, rl_res.belief_ema_params,
-        rl_res.grp_model, rl_res.grp_base_params,
+        deploy_model,
+        deploy_params,
+        rl_res.belief_model,
+        rl_res.belief_ema_params,
+        rl_res.grp_model,
+        rl_res.grp_base_params,
         w_rule=W_M_LEAGUE,
         belief_t_cal=t_cal,
     )

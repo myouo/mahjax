@@ -28,7 +28,7 @@ import numpy as np
 
 import mahjax
 from mahjong_rl.algo.sovereign_v6 import replicate_for_pmap, shard_for_pmap
-from mahjong_rl.algo.utility import W_PHOENIX_7D
+from mahjong_rl.algo.utility import W_PHOENIX_7D, resolve_rule
 from mahjong_rl.config import (
     BeliefConfig,
     EvalConfig,
@@ -87,7 +87,13 @@ class _CompiledDuplicateVsBCEvaluator:
             round_end="confirm",
         )
         self.num_players = self.env.num_players
-        rank_pts_arr = jnp.asarray(eval_cfg.rank_points, dtype=np.float32)
+        self.rule_spec = resolve_rule(eval_cfg.rule_name)
+        raw_rank_points = (
+            self.rule_spec.raw if eval_cfg.rank_points is None else eval_cfg.rank_points
+        )
+        rank_pts_arr = jnp.asarray(raw_rank_points, dtype=jnp.float32)
+        self.pt_null = float(np.mean(np.asarray(raw_rank_points, dtype=np.float32)))
+        self.pt_spread = float(raw_rank_points[0] - raw_rank_points[3])
 
         def eval_chunk(cand_pol, cand_bel, base_pol, base_bel, init_keys, step_seeds):
             cand_actor = make_v6_policy_actor(
@@ -145,6 +151,7 @@ class _CompiledDuplicateVsBCEvaluator:
             b_b = jax.device_put(base_bel)
 
         totals_list, ranks_list, pts_list, fin_list = [], [], [], []
+        ids_list = []
         num_walls = int(self.eval_cfg.num_walls)
         per_launch = self.chunk_walls * self.n_devices
         for start in range(0, num_walls, per_launch):
@@ -185,40 +192,90 @@ class _CompiledDuplicateVsBCEvaluator:
             ranks_list.append(r_c)
             pts_list.append(p_c)
             fin_list.append(f_c)
+            ids_list.append(np.arange(start, end, dtype=np.int64))
 
         totals = {k: np.concatenate([t[k] for t in totals_list], axis=0) for k in totals_list[0]}
         rank_idxs_np = np.concatenate(ranks_list, axis=0)
         pts_np = np.concatenate(pts_list, axis=0)
         finished_np = np.concatenate(fin_list, axis=0)
+        wall_ids = np.concatenate(ids_list, axis=0) if ids_list else np.zeros((0,), dtype=np.int64)
 
         wall_done = finished_np.all(axis=1)
         finished_wall_ratio = float(wall_done.mean())
-        eval_mask = wall_done if bool(wall_done.any()) else np.ones((num_walls,), dtype=bool)
-        wall_mean_pts = pts_np[eval_mask].mean(axis=1)
-        pt_mean = float(wall_mean_pts.mean())
-        n_eval_w = int(wall_mean_pts.shape[0])
-        pt_se = float(wall_mean_pts.std(ddof=1) / np.sqrt(max(n_eval_w, 1))) if n_eval_w > 1 else 0.0
-        eval_ranks_np = rank_idxs_np[eval_mask]
+        valid = bool(wall_done.any())
+        itt_wall_mean_pts = pts_np.mean(axis=1)
+        if valid:
+            wall_mean_pts = pts_np[wall_done].mean(axis=1)
+            completed_wall_ids = wall_ids[wall_done]
+            n_eval_w = int(wall_mean_pts.shape[0])
+            pt_mean = float(wall_mean_pts.mean())
+            pt_se = (
+                float(wall_mean_pts.std(ddof=1) / np.sqrt(n_eval_w)) if n_eval_w > 1 else 0.0
+            )
+            eval_ranks_np = rank_idxs_np[wall_done]
+            avg_rank = float(eval_ranks_np.mean() + 1.0)
+            rank_rates = [float((eval_ranks_np == r).mean()) for r in range(4)]
+        else:
+            wall_mean_pts = np.zeros((0,), dtype=np.float64)
+            completed_wall_ids = np.zeros((0,), dtype=np.int64)
+            n_eval_w = 0
+            pt_mean = float("nan")
+            pt_se = float("nan")
+            avg_rank = float("nan")
+            rank_rates = [float("nan")] * 4
+        itt_mean = float(itt_wall_mean_pts.mean()) if itt_wall_mean_pts.size else float("nan")
+        itt_se = (
+            float(itt_wall_mean_pts.std(ddof=1) / np.sqrt(itt_wall_mean_pts.size))
+            if itt_wall_mean_pts.size > 1
+            else float("nan")
+        )
+
         total_hands = float(totals["hands"].sum())
         denom_hands = max(total_hands, 1.0)
         total_won = float(totals["won"].sum())
         total_dealt = float(totals["dealt_in"].sum())
+        total_pao = float(totals["pao_ron"].sum() + totals["pao_tsumo"].sum())
         return {
+            "valid": valid,
+            "rule_name": self.rule_spec.name,
+            "rule_raw": tuple(float(x) for x in np.asarray(self.rule_spec.raw).tolist()),
+            "pt_null": self.pt_null,
+            "pt_spread": self.pt_spread,
             "total_games": float(rank_idxs_np.size),
+            "used_games": float(wall_done.sum() * self.num_players),
             "total_hands": total_hands,
             "finished_game_ratio": float(finished_np.mean()),
             "finished_wall_ratio": finished_wall_ratio,
+            "timed_out_lane_ratio": float(totals["timed_out"].mean()),
             "tenhou_pt_mean": pt_mean,
             "tenhou_pt_ci95": 1.96 * pt_se,
-            "avg_rank": float(eval_ranks_np.mean() + 1.0),
-            "rank_1_rate": float((eval_ranks_np == 0).mean()),
-            "rank_2_rate": float((eval_ranks_np == 1).mean()),
-            "rank_3_rate": float((eval_ranks_np == 2).mean()),
-            "rank_4_rate": float((eval_ranks_np == 3).mean()),
+            "tenhou_pt_se": pt_se,
+            "tenhou_pt_mean_minus_null": pt_mean - self.pt_null,
+            "normalized_utility_mean": (pt_mean - self.pt_null) / self.pt_spread
+            if self.pt_spread != 0
+            else float("nan"),
+            "tenhou_pt_mean_itt": itt_mean,
+            "tenhou_pt_ci95_itt": 1.96 * itt_se if np.isfinite(itt_se) else float("nan"),
+            "avg_rank": avg_rank,
+            "rank_1_rate": rank_rates[0],
+            "rank_2_rate": rank_rates[1],
+            "rank_3_rate": rank_rates[2],
+            "rank_4_rate": rank_rates[3],
             "hora_rate": total_won / denom_hands,
             "deal_in_rate": total_dealt / denom_hands,
+            "pao_rate": total_pao / denom_hands,
+            "pao_ron_rate": float(totals["pao_ron"].sum()) / denom_hands,
+            "pao_tsumo_rate": float(totals["pao_tsumo"].sum()) / denom_hands,
+            "tsumo_loss_rate": float(totals["tsumo_loss"].sum()) / denom_hands,
+            "draw_loss_rate": float(totals["draw_loss"].sum()) / denom_hands,
+            "tenpai_rate": float(totals["tenpai"].sum()) / denom_hands,
+            "special_draw_rate": float(totals["special_draw"].sum()) / denom_hands,
             "riichi_rate": float(totals["riichi"].sum()) / denom_hands,
             "meld_rate": float(totals["melded"].sum()) / denom_hands,
+            "wall_ids_all": wall_ids.tolist(),
+            "wall_mean_pts_itt": [round(float(x), 3) for x in itt_wall_mean_pts.tolist()],
+            "wall_ids_completed": completed_wall_ids.tolist(),
+            "wall_mean_pts_completed": [round(float(x), 3) for x in wall_mean_pts.tolist()],
             "eval_wall_s": round(time.perf_counter() - t0, 2),
         }
 
@@ -259,6 +316,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--opp-temperature", type=float, default=0.35)
     parser.add_argument("--oracle-replay-updates", type=int, default=6)
     parser.add_argument("--freeze-belief", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--public-value",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use the public policy rank/value head + true-return target instead of the privileged Oracle GRP path.",
+    )
     parser.add_argument("--checkpoint-every", type=int, default=50)
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--eval-walls", type=int, default=16)
@@ -298,6 +361,24 @@ def main(argv: Optional[List[str]] = None) -> None:
     grp_params = jax.device_put(d_grp["params"])
     belief_t_cal = float(d_bel.get("t_cal", d_bc.get("t_cal", 1.0)))
 
+    # Public rank/value head upgrade (Stage 0.5). Old Phase-0 BC checkpoints do not
+    # contain `rank_head`; add it from a fresh template. The head must be supervised
+    # in the BC warm-start before it is used as an RL baseline.
+    from mahjong_rl.models.equivariant import SovereignPolicyNet
+    from mahjong_rl.trainers.checkpoint import has_rank_head, upgrade_policy_params
+    from mahjong_rl.trainers.train_bc import init_policy_params
+
+    if not has_rank_head(bc_params):
+        template = init_policy_params(
+            SovereignPolicyNet(config=model_cfg), jax.random.PRNGKey(0)
+        )
+        bc_params = upgrade_policy_params(bc_params, template)
+        print(
+            "[BC upgrade] Added public rank/value head from template. "
+            "Run the Stage 0.5 BC warm-start before RL to calibrate it.",
+            flush=True,
+        )
+
     print(
         f"[Phase 0 Verified] BC top1={d_bc.get('val', {}).get('val_bc_top1_acc', 0.0):.4f} "
         f"ent={d_bc.get('val', {}).get('val_bc_entropy', 0.0):.3f} | "
@@ -335,6 +416,18 @@ def main(argv: Optional[List[str]] = None) -> None:
             ron_k_max=max(8192, 2 * n_per_dev),
             warmup_updates=int(args.warmup_updates),
             audit_interval=25,
+            use_public_value=bool(args.public_value),
+            value_coef=0.5,
+            rank_coef=0.1,
+            value_target_tau=0.005,
+            alpha_rnad_start=float(args.alpha_rnad),
+            alpha_rnad_end=0.0,
+            entropy_coef_start=float(args.entropy_coef),
+            entropy_coef_end=0.0,
+            shield_lambda_end=0.0 if args.public_value else 0.005,
+            min_policy_entropy=0.05 if args.public_value else 0.35,
+            max_p_riichi_legal=0.95 if args.public_value else 0.78,
+            safe_snapshot_max_p_riichi=0.90 if args.public_value else 0.65,
         ),
         num_envs=int(args.num_envs),
         num_steps=int(args.num_steps),
@@ -406,6 +499,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             )
 
         ev = evaluator.evaluate(cand_pol, cand_bel, bc_params, bel_params)
+        if not bool(ev.get("valid", True)):
+            print(
+                f"[EVAL upd {completed_upd:4d}] no completed wall at max_steps; "
+                "refusing to report a fallback placement estimate",
+                flush=True,
+            )
+            return
         pt_mean = float(ev["tenhou_pt_mean"])
         ci95 = float(ev["tenhou_pt_ci95"])
         is_best = (best_state["upd"] is None) or (pt_mean > best_state["pt"])

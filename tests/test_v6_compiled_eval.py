@@ -71,6 +71,10 @@ def test_compiled_duplicate_evaluator_both_modes():
         assert np.isfinite(res["tenhou_pt_mean"])
         assert 0.0 <= res["finished_game_ratio"] <= 1.0
         assert len(res["wall_mean_pts"]) >= 1
+    # Self-play with the same 7d rule and greedy actions: the 4 seat rotations
+    # of one deal are a zero-sum permutation, so the candidate's mean utility is
+    # exactly 0 (the M[i,i] ~ 0 sanity check used by the PSRO meta-game).
+    assert abs(vs_params["normalized_utility_mean"]) < 1e-5
 
     # Second call must reuse the compiled executable (and still be correct).
     again = ev.evaluate(p_pol, p_bel, p_pol, p_bel)

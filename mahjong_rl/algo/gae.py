@@ -24,6 +24,20 @@ def compute_terminal_rank_matrix_4x4(
     return jnp.where(done, perm, uniform)
 
 
+def compute_terminal_utility_vector(
+    term_rank_abs: jnp.ndarray,
+    w_table_abs: jnp.ndarray,
+) -> jnp.ndarray:
+    """Map an absolute-seat `(..., 4, 4)` rank one-hot / soft matrix to per-seat utility.
+
+    `w_table_abs[..., seat, rank]` is the (normalized) utility of `rank` for `seat`.
+    Returns `(..., 4)` normalized utility for the four absolute seats.
+    """
+    rank_idx = jnp.argmax(term_rank_abs, axis=-1)  # (..., 4) absolute seat -> rank
+    gathered = jnp.take_along_axis(w_table_abs.astype(jnp.float32), rank_idx[..., None], axis=-1)
+    return gathered[..., 0]
+
+
 def calculate_dual_rate_simplex_td_lambda(
     v_oracle_4x4: jnp.ndarray,
     v_bootstrap_4x4: jnp.ndarray,
@@ -33,12 +47,17 @@ def calculate_dual_rate_simplex_td_lambda(
     round_ended: jnp.ndarray,
     lambda_intra: float = 1.0,
     lambda_inter: float = 0.0,
+    terminated: jnp.ndarray | None = None,
+    truncated: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """Birkhoff-closed Dual-Rate Simplex TD(lambda) targets `(B, T, 4, 4)`.
 
     Preserves exact Birkhoff polytope closure (`row_sum == 1`, `col_sum == 1`) at every step
     via convex combinations of doubly-stochastic matrices:
-    - If `done[b, t]`: `target = terminal_rank_4x4[b, t]` (exact 1-hot permutation, zero cross-episode leak!)
+    - If `terminated[b, t]`: `target = terminal_rank_4x4[b, t]` (exact 1-hot permutation)
+    - Else if `truncated[b, t]`: `target = v_oracle_4x4[b, t]` (the current value at the
+      truncated state; a truncated hanchan is NOT a terminal rank, so using the current
+      score ordering would leak a false terminal)
     - Else if `round_ended[b, t]`:
       * when `lambda_inter <= 0.0` (default): `target = GRP_EMA(s_{t+1})` (zero cross-round bleed!)
       * otherwise: `target = (1 - lambda_inter) * GRP_EMA(s_{t+1}) + lambda_inter * next_target`
@@ -50,17 +69,23 @@ def calculate_dual_rate_simplex_td_lambda(
         v_oracle_4x4: `(B, T, 4, 4)` Oracle placement matrices at `s_t`.
         v_bootstrap_4x4: `(B, 4, 4)` Oracle placement matrix at `s_T` (post-rollout state).
         grp_ema_next_4x4: `(B, T, 4, 4)` `GRP_EMA` placement matrices at `s_{t+1}`.
-        terminal_rank_4x4: `(B, T, 4, 4)` exact permutation matrices when `dones[b, t]` is True.
-        dones: `(B, T)` bool, True on the LAST step of a hanchan.
+        terminal_rank_4x4: `(B, T, 4, 4)` exact permutation matrices on **terminated** steps.
+        dones: `(B, T)` bool, True on the LAST step of an episode (`terminated | truncated`).
+            A done step without a matching terminated/truncated mask is stopped at
+            the current value (never at the next-episode GRP/round-end branch).
         round_ended: `(B, T)` bool, True when step `t` ended a hand/round.
         lambda_intra: Intra-round TD(lambda) decay (default `1.0`).
         lambda_inter: Cross-round TD(lambda) blend with `GRP_EMA` (default `0.0`).
+        terminated: Optional `(B, T)` bool; defaults to `dones` (legacy behavior).
+        truncated: Optional `(B, T)` bool; defaults to all False.
 
     Returns:
         targets_4x4: `(B, T, 4, 4)` float32 doubly-stochastic TD targets.
     """
     lam_in = float(lambda_intra)
     lam_out = float(lambda_inter)
+    term_seq_all = dones if terminated is None else terminated
+    trunc_seq_all = jnp.zeros_like(dones) if truncated is None else truncated
 
     def single_env(
         v_seq: jnp.ndarray,
@@ -69,21 +94,44 @@ def calculate_dual_rate_simplex_td_lambda(
         term_seq: jnp.ndarray,
         done_seq: jnp.ndarray,
         rend_seq: jnp.ndarray,
+        terminated_seq: jnp.ndarray,
+        truncated_seq: jnp.ndarray,
     ) -> jnp.ndarray:
         # Next-step Oracle estimate V_oracle(s_{t+1}) for t = 0..T-1
         v_next_seq = jnp.concatenate([v_seq[1:], v_boot[None, :, :]], axis=0)  # (T, 4, 4)
 
         def scan_fn(next_target, inputs):
-            v_next, grp_next, term_mat, is_done, is_rend = inputs
+            v_curr, v_next, grp_next, term_mat, is_done, is_rend, is_term, is_trunc = inputs
             intra_t = next_target if lam_in >= 1.0 else (1.0 - lam_in) * v_next + lam_in * next_target
             inter_t = grp_next if lam_out <= 0.0 else (1.0 - lam_out) * grp_next + lam_out * next_target
-            target_t = jnp.where(is_done, term_mat, jnp.where(is_rend, inter_t, intra_t))
+            nonterm_t = jnp.where(is_rend, inter_t, intra_t)
+            # A truncated (non-terminated) hanchan has no exact final rank; use the
+            # current value estimate as a stop-gradient fixed point instead of a
+            # false terminal permutation built from the current scores.  A done
+            # step that is neither terminated nor explicitly truncated (mixed or
+            # legacy calling convention) must also stop at the current value; the
+            # round-end/GRP branch would leak the next episode's state.
+            boundary_stop = is_done & (~is_term) & (~is_trunc)
+            target_t = jnp.where(
+                boundary_stop,
+                v_curr,
+                jnp.where(is_trunc, v_curr, jnp.where(is_term, term_mat, nonterm_t)),
+            )
             return target_t, target_t
 
         _, targets = lax.scan(
             scan_fn,
             v_boot,
-            (v_next_seq, grp_next_seq, term_seq, done_seq, rend_seq),
+            (
+                v_seq,
+                v_next_seq,
+                grp_next_seq,
+                term_seq,
+                done_seq,
+                rend_seq,
+                terminated_seq,
+                truncated_seq,
+            ),
             reverse=True,
         )
         return targets
@@ -95,16 +143,18 @@ def calculate_dual_rate_simplex_td_lambda(
         terminal_rank_4x4,
         dones,
         round_ended,
+        term_seq_all,
+        trunc_seq_all,
     )
 
 
 def compute_round_outcome_targets(
-    scores_curr: jnp.ndarray,         # (B, T, 4) int32/float32 absolute scores at s_t
-    scores_post: jnp.ndarray,         # (B, T, 4) int32/float32 absolute scores right after step t
-    round_ended: jnp.ndarray,         # (B, T) bool
-    dones: jnp.ndarray,               # (B, T) bool
-    step_winner_abs: jnp.ndarray,     # (B, T) int32 in {0..3} if TSUMO/RON else 4 (draw)
-    current_players: jnp.ndarray,     # (B, T) int32 acting seat at s_t
+    scores_curr: jnp.ndarray,  # (B, T, 4) int32/float32 absolute scores at s_t
+    scores_post: jnp.ndarray,  # (B, T, 4) int32/float32 absolute scores right after step t
+    round_ended: jnp.ndarray,  # (B, T) bool
+    dones: jnp.ndarray,  # (B, T) bool
+    step_winner_abs: jnp.ndarray,  # (B, T) int32 in {0..3} if TSUMO/RON else 4 (draw)
+    current_players: jnp.ndarray,  # (B, T) int32 acting seat at s_t
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Compute ego-frame Dual-Horizon auxiliary targets for `OracleCriticNet`.
 
@@ -113,6 +163,7 @@ def compute_round_outcome_targets(
         score_delta_ego: `(B, T, 4)` float32 `(round_end_scores - scores_curr) / 100.0` in ego frame
         aux_valid: `(B, T)` bool, True iff the round terminated within the rollout window.
     """
+
     def single_env(sc_c, sc_p, rend, dn, win_abs, cp_seq):
         def scan_fn(carry, inputs):
             end_scores, end_win, has_end = carry
@@ -146,9 +197,7 @@ def compute_round_outcome_targets(
         )
         return w_ego, d_ego, valid
 
-    return jax.vmap(single_env)(
-        scores_curr, scores_post, round_ended, dones, step_winner_abs, current_players
-    )
+    return jax.vmap(single_env)(scores_curr, scores_post, round_ended, dones, step_winner_abs, current_players)
 
 
 def compute_terminal_rank_rewards(
@@ -156,15 +205,23 @@ def compute_terminal_rank_rewards(
     done: jnp.ndarray,
     rank_points: Tuple[float, float, float, float] = (90.0, 45.0, 0.0, -135.0),
     reward_scale: float = 135.0,
+    w_norm: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
-    """Compute exact Tenhou placement rewards when a hanchan terminates (zeros otherwise).
+    """Compute exact placement rewards when a hanchan terminates (zeros otherwise).
 
     Ties are broken by `init_wind` (seat order at game start), matching Tenhou and MahJax.
+
+    For RL training pass `w_norm` (the zero-sum, unit-spread utility of the table's rule);
+    the legacy `rank_points / reward_scale` path is kept for raw/eval diagnostics only.
+    Mixing a raw/135 value into the value target is a scale error.
     """
     scores = jnp.asarray(state.round_state.score)  # (4,)
     init_wind = jnp.asarray(state.round_state.init_wind)  # (4,)
     order = jnp.lexsort((init_wind, -scores))  # 0th element is 1st place
-    pts_table = jnp.asarray(rank_points, dtype=jnp.float32) / float(reward_scale)
+    if w_norm is not None:
+        pts_table = jnp.asarray(w_norm, dtype=jnp.float32)
+    else:
+        pts_table = jnp.asarray(rank_points, dtype=jnp.float32) / float(reward_scale)
     rank_rew = jnp.zeros_like(pts_table).at[order].set(pts_table)
     return jnp.where(done, rank_rew, jnp.zeros_like(rank_rew))
 

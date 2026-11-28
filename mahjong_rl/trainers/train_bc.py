@@ -10,8 +10,8 @@ Architecture is 100% IDENTICAL between Phase 0-C BC and Phase 2 RL:
 
 from __future__ import annotations
 
-from pathlib import Path
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import jax
@@ -65,6 +65,7 @@ def init_policy_params(model: SovereignPolicyNet, rng: jax.Array) -> Any:
         delta_u_ryuukyoku=jnp.zeros((2,), dtype=jnp.float32),
         delta_u_ron_87=jnp.zeros((2, 87), dtype=jnp.float32),
         legal_action_mask=jnp.ones((2, 87), dtype=jnp.bool_),
+        return_aux=True,
     )
 
 
@@ -94,12 +95,11 @@ def _compute_batch_trinity(
         w_opp_5d=w_opp_5d,
         temperature_cal=belief_t_cal,
     )
-    grp_fn = lambda gf: grp_model.apply(grp_params, gf)
 
-    def _one_trinity(
-        sc, rn, rl, hb, ky, dl, iw, wr, cp,
-        p_d, p_sb, p_ct, p_t, wm, ld, ld_red
-    ):
+    def grp_fn(gf):
+        return grp_model.apply(grp_params, gf)
+
+    def _one_trinity(sc, rn, rl, hb, ky, dl, iw, wr, cp, p_d, p_sb, p_ct, p_t, wm, ld, ld_red):
         tbl = TableSnapshot(
             scores=sc,
             round_num=rn,
@@ -223,11 +223,30 @@ def train_bc(
             log_p = masked_categorical_log_probs(logits, mask)
             idx = jnp.arange(actions.shape[0], dtype=jnp.int32)
             nll = -log_p[idx, actions]
-            loss = masked_mean(nll, active)
+            bc_loss = masked_mean(nll, active)
+
+            # Public rank/value head warm-start: predict the final absolute rank
+            # matrix from the current public state, rotated into the ego frame.
+            term_abs = batch["final_rank_matrix_4x4"].astype(jnp.float32)
+            cp = batch["current_player"].astype(jnp.int32)
+            order = (jnp.arange(4, dtype=jnp.int32)[None, :] + cp[:, None]) % 4  # (B, 4) ego-relative -> absolute seat
+            term_ego = jnp.take_along_axis(term_abs, order[:, :, None], axis=1)
+            probs = aux["rank_probs_ego"]
+            rank_ce = -jnp.mean(jnp.sum(term_ego * jnp.log(jnp.clip(probs, 1e-7, 1.0)), axis=-1))
+            rank_acc = jnp.mean((jnp.argmax(term_ego, axis=-1) == jnp.argmax(probs, axis=-1)).astype(jnp.float32))
+            # Distill the frozen public GRP table prior into the rank head.  The GRP
+            # is a public (table-feature) model; stop-gradient keeps this a target.
+            grp_probs = grp_model.apply(jax.lax.stop_gradient(p_grp), batch["grp_features"])
+            grp_ego = jnp.take_along_axis(grp_probs, order[:, :, None], axis=1)
+            grp_distill_ce = -jnp.mean(jnp.sum(grp_ego * jnp.log(jnp.clip(probs, 1e-7, 1.0)), axis=-1))
+            loss = bc_loss + float(cfg.rank_coef) * rank_ce + float(cfg.grp_distill_coef) * grp_distill_ce
             preds = jnp.argmax(jnp.where(mask, logits, -1e9), axis=-1)
             acc = masked_mean((preds == actions).astype(jnp.float32), active)
             return loss, {
-                "bc_loss": loss,
+                "bc_loss": bc_loss,
+                "rank_ce": rank_ce,
+                "rank_acc": rank_acc,
+                "grp_distill_ce": grp_distill_ce,
                 "bc_acc": acc,
                 "beta_risk": aux["beta_risk"],
                 "beta_offense": aux["beta_offense"],
@@ -237,6 +256,7 @@ def train_bc(
         return grads, metrics
 
     if use_pmap:
+
         def _pmap_step(p, o, p_bel, p_grp, batch, step_key):
             grads, metrics = _loss_and_grads(p, p_bel, p_grp, batch, step_key)
             grads = jax.lax.pmean(grads, axis_name="devices")
@@ -251,6 +271,7 @@ def train_bc(
         bel_rep = _replicate(belief_params, n_devices)
         grp_rep = _replicate(grp_params, n_devices)
     else:
+
         @jax.jit
         def train_step_jit(p, o, batch, step_key):
             grads, metrics = _loss_and_grads(p, belief_params, grp_params, batch, step_key)
@@ -273,6 +294,8 @@ def train_bc(
         "action_mask",
         "current_player",
         "w_table_abs",
+        "final_rank_matrix_4x4",
+        "grp_features",
         "table_scores",
         "table_round_num",
         "table_round_limit",
@@ -338,7 +361,8 @@ def train_bc(
                 sps = (n_steps * cfg.batch_size) / dt_ep
                 print(
                     f"[Phase 0-C BC] ep {epoch + 1}/{cfg.num_epochs} | step {n_steps} | "
-                    f"loss={float(m_host['bc_loss']):.4f} acc={float(m_host['bc_acc'])*100:.1f}% "
+                    f"loss={float(m_host['bc_loss']):.4f} acc={float(m_host['bc_acc']) * 100:.1f}% "
+                    f"rank_ce={float(m_host.get('rank_ce', 0.0)):.4f} "
                     f"beta_r={float(m_host['beta_risk']):.3f} beta_o={float(m_host['beta_offense']):.3f} | "
                     f"{sps:,.0f} steps/s | elapsed={dt_ep:.0f}s",
                     flush=True,
@@ -356,9 +380,10 @@ def train_bc(
             rem_s = ((time.perf_counter() - t_all) / (epoch + 1)) * (cfg.num_epochs - epoch - 1)
             print(
                 f"[Phase 0-C BC] ep {epoch + 1}/{cfg.num_epochs} DONE ({n_steps} batches, {ep_s:.1f}s) | "
-                f"loss={summary.get('bc_loss', 0.0):.4f} acc={summary.get('bc_acc', 0.0)*100:.1f}% "
+                f"loss={summary.get('bc_loss', 0.0):.4f} acc={summary.get('bc_acc', 0.0) * 100:.1f}% "
+                f"rank_ce={summary.get('rank_ce', 0.0):.4f} "
                 f"beta_r={summary.get('beta_risk', 0.0):.3f} beta_o={summary.get('beta_offense', 0.0):.3f} | "
-                f"ETA={rem_s/60:.1f}m",
+                f"ETA={rem_s / 60:.1f}m",
                 flush=True,
             )
 

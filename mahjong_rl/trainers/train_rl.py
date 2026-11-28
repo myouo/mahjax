@@ -14,14 +14,13 @@ Implements all verified Sovereign-Mahjong V6 architectural & systems invariants:
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
-import math
 import os
-from pathlib import Path
 import pickle
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Deque, Dict, List, Optional
 
 import jax
 import jax.numpy as jnp
@@ -32,8 +31,10 @@ import mahjax
 from mahjax.common.action import Action
 from mahjong_rl.algo.gae import (
     calculate_dual_rate_simplex_td_lambda,
+    calculate_turn_based_gae,
     compute_round_outcome_targets,
     compute_terminal_rank_matrix_4x4,
+    compute_terminal_utility_vector,
 )
 from mahjong_rl.algo.legal_ron import (
     compute_analytical_trinity,
@@ -47,13 +48,13 @@ from mahjong_rl.algo.sovereign_v6 import (
     SelfHealingManager,
     build_isolated_optimizers,
     compute_belief_loss_v6,
-    compute_binary_roc_auc,
     compute_dual_anchor_rho_probs,
     compute_oracle_loss_v6,
     compute_policy_loss_v6,
     compute_shield_lambda,
     ema_update_params,
     init_running_rms,
+    linear_schedule,
     masked_categorical_log_probs,
     masked_categorical_probs,
     masked_mean,
@@ -77,9 +78,14 @@ from mahjong_rl.features.obs_v6 import (
 )
 from mahjong_rl.features.oracle import NUM_ORACLE_PLANES, encode_oracle_planes
 from mahjong_rl.models.belief import BeliefNet
-from mahjong_rl.models.equivariant import SovereignPolicyNet
+from mahjong_rl.models.equivariant import (
+    SovereignPolicyNet,
+    apply_rank_head,
+    extract_rank_head,
+)
 from mahjong_rl.models.grp import GRP_FEATURE_DIM, GRPNet, encode_grp_features
 from mahjong_rl.models.oracle import OracleCriticNet
+from mahjong_rl.trainers.checkpoint import has_rank_head, upgrade_policy_params
 from mahjong_rl.trainers.train_bc import init_policy_params
 from mahjong_rl.trainers.train_belief import _init_belief_params
 
@@ -98,6 +104,8 @@ class V6RLResult:
     oracle_params: Any
     outer_snapshots: List[Any]
     history: List[Dict[str, float]]
+    aborted: bool = False
+    completed_updates: int = 0
 
 
 def _init_oracle_params(
@@ -166,6 +174,18 @@ def _atomic_save_pickle(path: Path | str, payload: Any) -> Path:
     return dst
 
 
+def _rotate_abs_to_ego(mat: jnp.ndarray, cp: jnp.ndarray) -> jnp.ndarray:
+    """Rotate `(..., 4, 4)` absolute-seat rows to ego order `[me, right, across, left]`."""
+    order = (jnp.arange(4, dtype=jnp.int32) + cp[..., None]) % 4
+    return jnp.take_along_axis(mat, order[..., None], axis=-2)
+
+
+def _rotate_ego_to_abs(mat: jnp.ndarray, cp: jnp.ndarray) -> jnp.ndarray:
+    """Rotate `(..., 4, 4)` ego-order rows back to absolute seat order."""
+    inv = (jnp.arange(4, dtype=jnp.int32) - cp[..., None]) % 4
+    return jnp.take_along_axis(mat, inv[..., None], axis=-2)
+
+
 def _desync_hanchan_envs(
     env: Any,
     env_state: Any,
@@ -207,7 +227,7 @@ def _desync_hanchan_envs(
     return _run(env_state, rng_key)
 
 
-def train_rl_v6(
+def train_rl_v6(  # noqa: C901
     cfg: RLConfig,
     *,
     policy_params_init: Optional[Any] = None,
@@ -222,6 +242,8 @@ def train_rl_v6(
     checkpoint_path: Optional[Path | str] = None,
     checkpoint_every: int = 50,
     on_checkpoint: Optional[Callable[[int, Path], None]] = None,
+    opponent_pool: Optional[List[Any]] = None,
+    opponent_meta: Optional[np.ndarray] = None,
 ) -> V6RLResult:
     """Run Phase 1 (Frozen-Policy Warmup) + Phase 2 (Sovereign-Mahjong V6 RL).
 
@@ -230,12 +252,9 @@ def train_rl_v6(
     optimizer states, PFSP pool, outer R-NaD snapshots, Running-RMS, and BC anchor).
     """
     n_devices = jax.local_device_count() if multi_gpu else 1
-    use_pmap = (
-        n_devices > 1
-        and (cfg.num_envs % n_devices == 0)
-        and (cfg.minibatch_size % n_devices == 0)
-    )
+    use_pmap = n_devices > 1 and (cfg.num_envs % n_devices == 0) and (cfg.minibatch_size % n_devices == 0)
     envs_per_dev = cfg.num_envs // n_devices if use_pmap else cfg.num_envs
+    use_public = bool(cfg.rnad.use_public_value)
 
     def _rep(tree: Any) -> Any:
         return replicate_for_pmap(tree, n_devices) if use_pmap else tree
@@ -274,11 +293,23 @@ def train_rl_v6(
     rng = jax.random.PRNGKey(cfg.seed + start_update)
     rng, k_pi, k_bel, k_grp, k_ora, k_pool, k_env, k_desync = jax.random.split(rng, 8)
 
-    params_pi = init_policy_params(policy_net, k_pi) if policy_params_init is None else _clone_params(policy_params_init)
+    params_pi = (
+        init_policy_params(policy_net, k_pi) if policy_params_init is None else _clone_params(policy_params_init)
+    )
+    if use_public and not has_rank_head(params_pi):
+        _template = init_policy_params(policy_net, jax.random.PRNGKey(cfg.seed + 99991))
+        params_pi = upgrade_policy_params(params_pi, _template)
+        if verbose:
+            print(
+                "[RL] Added public rank/value head from a fresh template; run the BC warm-start to calibrate it.",
+                flush=True,
+            )
     params_bc = _clone_params(params_pi)
     params_rho_base = _clone_params(params_pi)
 
-    params_b_fast = _init_belief_params(belief_net, k_bel) if belief_params_init is None else _clone_params(belief_params_init)
+    params_b_fast = (
+        _init_belief_params(belief_net, k_bel) if belief_params_init is None else _clone_params(belief_params_init)
+    )
     params_b_ema = _clone_params(params_b_fast)
 
     if grp_params_init is None:
@@ -363,10 +394,17 @@ def train_rl_v6(
         k_pool,
         phoenix_7d_only=cfg.rnad.phoenix_7d_only,
         pfsp_frac=cfg.rnad.pfsp_frac,
+        column_br=bool(cfg.rnad.psro_column_br),
     )
     is_pfsp_np = np.asarray(jax.device_get(is_pfsp_env), dtype=bool)
     sp_idx_np = np.flatnonzero(~is_pfsp_np)
     pfsp_idx_np = np.flatnonzero(is_pfsp_np)
+
+    if use_pmap and (cfg.rnad.psro_column_br or float(cfg.rnad.pfsp_frac) >= 1.0) and len(pfsp_idx_np) % n_devices != 0:
+        raise ValueError(
+            "psro_column_br / pfsp_frac>=1.0 requires num_envs divisible by n_devices "
+            f"(got {len(pfsp_idx_np)} PFSP envs, {n_devices} devices)"
+        )
 
     if use_pmap:
         # Ensure equal static (n_sp_per_dev, n_pfsp_per_dev) per GPU while striding evenly across seats/rules
@@ -380,10 +418,7 @@ def train_rl_v6(
             is_pfsp_env = is_pfsp_env.at[move_j].set(False)
         n_sp_per_dev = len(sp_idx_np) // n_devices
         n_pfsp_per_dev = len(pfsp_idx_np) // n_devices
-        dev_orders = [
-            np.concatenate([sp_idx_np[d::n_devices], pfsp_idx_np[d::n_devices]])
-            for d in range(n_devices)
-        ]
+        dev_orders = [np.concatenate([sp_idx_np[d::n_devices], pfsp_idx_np[d::n_devices]]) for d in range(n_devices)]
         reorder_idx = jnp.asarray(np.concatenate(dev_orders), dtype=jnp.int32)
     else:
         n_sp_per_dev = int(len(sp_idx_np))
@@ -404,7 +439,9 @@ def train_rl_v6(
             n_devices,
         )
         w_tables_exec = shard_for_pmap(w_tables.reshape((n_devices, envs_per_dev) + w_tables.shape[1:]), n_devices)
-        learn_mask_exec = shard_for_pmap(learning_seat_mask.reshape((n_devices, envs_per_dev) + learning_seat_mask.shape[1:]), n_devices)
+        learn_mask_exec = shard_for_pmap(
+            learning_seat_mask.reshape((n_devices, envs_per_dev) + learning_seat_mask.shape[1:]), n_devices
+        )
     else:
         w_tables_exec = w_tables
         learn_mask_exec = learning_seat_mask
@@ -427,7 +464,9 @@ def train_rl_v6(
         t_cal,
         roll_rng,
     ):
-        grp_base_fn = lambda gf: grp_net.apply(p_grp_base, gf)
+        def grp_base_fn(gf):
+            return grp_net.apply(p_grp_base, gf)
+
         opp_temp = float(cfg.rnad.opp_temperature)
 
         def eval_single_env_step(st, w_abs, l_mask_4, step_rng, is_self_play: bool):
@@ -505,7 +544,16 @@ def train_rl_v6(
                 delta_u_ron_87=du_ron_87,
                 legal_action_mask=legal_mask,
             )
-            logits_pi = policy_net.apply(p_pi, **pol_kwargs)
+            if use_public:
+                logits_pi, aux_pi = policy_net.apply(p_pi, return_aux=True, **pol_kwargs)
+                v_me = aux_pi["v_me"]
+                rank_probs_ego = aux_pi["rank_probs_ego"]
+                g_pi = aux_pi["g"]
+            else:
+                logits_pi = policy_net.apply(p_pi, **pol_kwargs)
+                v_me = jnp.zeros((), dtype=jnp.float32)
+                rank_probs_ego = jnp.zeros((4, 4), dtype=jnp.float32)
+                g_pi = jnp.zeros((cfg.model.global_hidden_dim,), dtype=jnp.float32)
             p_riichi_pi = masked_categorical_probs(logits_pi, legal_mask)[Action.RIICHI]
             if is_self_play:
                 is_learn = jnp.bool_(True)
@@ -529,7 +577,9 @@ def train_rl_v6(
                     old_log_p = log_p_act[action]
 
             raw_next = env.step(clean_st, action, k_step)
-            done = raw_next.terminated | raw_next.truncated
+            terminated = raw_next.terminated
+            truncated = raw_next.truncated
+            done = terminated | truncated
             round_ended = (
                 done
                 | (raw_next.round_state.round != clean_st.round_state.round)
@@ -544,9 +594,12 @@ def train_rl_v6(
             )
             scores_curr = clean_st.round_state.score.astype(jnp.int32)
             scores_post = raw_next.round_state.score.astype(jnp.int32)
-            term_rank_4x4 = compute_terminal_rank_matrix_4x4(
-                scores_post, raw_next.round_state.init_wind, done
-            )
+            # Only a *terminated* hanchan has an exact final rank. A truncated rollout
+            # state must not be labeled with its current score ordering; its target is
+            # handled by calculate_dual_rate_simplex_td_lambda via the `truncated` mask.
+            term_rank_4x4 = compute_terminal_rank_matrix_4x4(scores_post, raw_next.round_state.init_wind, terminated)
+            term_u_abs = compute_terminal_utility_vector(term_rank_4x4, w_abs)
+            rewards = jnp.where(terminated, term_u_abs, jnp.zeros_like(term_u_abs))
             grp_ema_next_4x4 = grp_net.apply(p_grp_ema, encode_grp_features(raw_next))
 
             next_st = jax.lax.cond(done, lambda: env.init(k_reset), lambda: raw_next)
@@ -574,6 +627,13 @@ def train_rl_v6(
                 "v_delta_u_ego": ora_out["delta_u_ego"],
                 "belief_pred_mean": jnp.mean(b_out["p_deal"]),
                 "term_rank_4x4": term_rank_4x4,
+                "term_u_abs": term_u_abs,
+                "rewards": rewards,
+                "terminated": terminated,
+                "truncated": truncated,
+                "v_me": v_me,
+                "rank_probs_ego": rank_probs_ego,
+                "g": g_pi,
                 "w_table_ego": w_ego_4x4,
                 "w_opp_5d": w_opp_5d,
                 "action": action,
@@ -600,9 +660,7 @@ def train_rl_v6(
             step_keys = jax.random.split(k_sub, envs_per_dev)
             parts_st, parts_tr = [], []
             if n_sp_per_dev > 0:
-                st_sp, tr_sp = jax.vmap(
-                    lambda s, w, lm_, k: eval_single_env_step(s, w, lm_, k, is_self_play=True)
-                )(
+                st_sp, tr_sp = jax.vmap(lambda s, w, lm_, k: eval_single_env_step(s, w, lm_, k, is_self_play=True))(
                     jax.tree_util.tree_map(lambda x: x[:n_sp_per_dev], st_b),
                     w_tab[:n_sp_per_dev],
                     learn_mask[:n_sp_per_dev],
@@ -611,9 +669,7 @@ def train_rl_v6(
                 parts_st.append(st_sp)
                 parts_tr.append(tr_sp)
             if n_pfsp_per_dev > 0:
-                st_pf, tr_pf = jax.vmap(
-                    lambda s, w, lm_, k: eval_single_env_step(s, w, lm_, k, is_self_play=False)
-                )(
+                st_pf, tr_pf = jax.vmap(lambda s, w, lm_, k: eval_single_env_step(s, w, lm_, k, is_self_play=False))(
                     jax.tree_util.tree_map(lambda x: x[n_sp_per_dev:], st_b),
                     w_tab[n_sp_per_dev:],
                     learn_mask[n_sp_per_dev:],
@@ -624,13 +680,13 @@ def train_rl_v6(
             if len(parts_st) == 1:
                 next_st_b, trans_b = parts_st[0], parts_tr[0]
             else:
-                next_st_b = jax.tree_util.tree_map(lambda a, b: jnp.concatenate([a, b], axis=0), parts_st[0], parts_st[1])
+                next_st_b = jax.tree_util.tree_map(
+                    lambda a, b: jnp.concatenate([a, b], axis=0), parts_st[0], parts_st[1]
+                )
                 trans_b = jax.tree_util.tree_map(lambda a, b: jnp.concatenate([a, b], axis=0), parts_tr[0], parts_tr[1])
             return (next_st_b, r), trans_b
 
-        (final_st_b, _), traj_tb = jax.lax.scan(
-            scan_step, (init_env_state, roll_rng), None, length=cfg.num_steps
-        )
+        (final_st_b, _), traj_tb = jax.lax.scan(scan_step, (init_env_state, roll_rng), None, length=cfg.num_steps)
 
         # Compute bootstrap V_oracle(s_T) at final_st_b for Dual-Rate Simplex TD(lambda)
         def eval_bootstrap(st, w_abs):
@@ -639,7 +695,9 @@ def train_rl_v6(
             obs = encode_obs_v6(clean_st)
             ora_planes = encode_oracle_planes(clean_st)
             grp_f = encode_grp_features(clean_st)
+            tbl = extract_table_snapshot(clean_st)
             w_ego_4x4 = rotate_utility_matrix_ego(w_abs, cp)
+            w_me = w_ego_4x4[0]
             w_opp_5d = build_opponent_utility_features(
                 w_ego_4x4[1:], jnp.ones((3,), dtype=jnp.float32), rng_key=None, dropout_prob=0.0
             )
@@ -653,7 +711,7 @@ def train_rl_v6(
                 w_opp_5d=w_opp_5d,
                 temperature_cal=t_cal,
             )
-            _, grp_logits_base = grp_net.apply(p_grp_base, grp_f, return_logits=True)
+            grp_curr_4x4, grp_logits_base = grp_net.apply(p_grp_base, grp_f, return_logits=True)
             ora_out = oracle_net.apply(
                 p_oracle,
                 planes=obs["planes"],
@@ -664,10 +722,47 @@ def train_rl_v6(
                 current_player=cp,
                 river_spatial_feat=b_out["river_spatial_feat"],
             )
-            return ora_out["probs_4x4"]
+            if use_public:
+                du_ron_3opp, du_ron_87, du_agari_3, du_ryu, call_threat = compute_analytical_trinity(
+                    s_table=tbl,
+                    p_deal_3opp=b_out["p_deal"],
+                    p_score_bins=b_out["p_score_bin"],
+                    p_call_threat_3=b_out["p_call_threat"],
+                    p_tenpai_3=b_out["p_tenpai"],
+                    w_me=w_me,
+                    last_draw_type=obs["last_draw_type"],
+                    is_last_draw_red=obs["is_last_draw_red"],
+                    grp_fn=lambda gf: grp_net.apply(p_grp_base, gf),
+                    curr_mat=grp_curr_4x4,
+                )
+                pol_kwargs = dict(
+                    planes=obs["planes"],
+                    delta_u_ron_3opp=du_ron_3opp,
+                    call_threat_plane=call_threat,
+                    scalars=obs["scalars"],
+                    river_tokens=obs["river_tokens"],
+                    river_tile_ids=obs["river_tile_ids"],
+                    river_valid_mask=obs["river_valid_mask"],
+                    last_draw_type=obs["last_draw_type"],
+                    is_last_draw_red=obs["is_last_draw_red"],
+                    target_type=obs["target_type"],
+                    target_is_red=obs["target_is_red"],
+                    w_ego=w_me,
+                    delta_u_agari_3=du_agari_3,
+                    delta_u_ryuukyoku=du_ryu,
+                    delta_u_ron_87=du_ron_87,
+                    legal_action_mask=clean_st.legal_action_mask.astype(jnp.bool_),
+                )
+                _, aux_boot = policy_net.apply(p_pi, return_aux=True, **pol_kwargs)
+                g_boot = aux_boot["g"]
+                rank_boot_ego = aux_boot["rank_probs_ego"]
+            else:
+                g_boot = jnp.zeros((cfg.model.global_hidden_dim,), dtype=jnp.float32)
+                rank_boot_ego = jnp.zeros((4, 4), dtype=jnp.float32)
+            return ora_out["probs_4x4"], g_boot, rank_boot_ego, cp
 
-        v_boot_b = jax.vmap(eval_bootstrap)(final_st_b, w_tab)  # (envs_per_dev, 4, 4)
-        return final_st_b, traj_tb, v_boot_b
+        v_boot_b, g_boot_b, rank_boot_ego_b, cp_boot_b = jax.vmap(eval_bootstrap)(final_st_b, w_tab)
+        return final_st_b, traj_tb, v_boot_b, g_boot_b, rank_boot_ego_b, cp_boot_b
 
     rollout_fn = jax.pmap(_rollout_single_dev) if use_pmap else jax.jit(_rollout_single_dev)
 
@@ -681,7 +776,17 @@ def train_rl_v6(
     # JIT/PMAP 2: Dual-Rate Simplex TD + Tail Masking + Running-RMS + Cached Anchors
     # =========================================================================
     def _make_prepare_fn(precompute_bc_rho: bool):
-        def _prepare_single_dev(traj_tb, v_boot_b, rms_st, p_bc, p_rho_base):
+        def _prepare_single_dev(
+            traj_tb,
+            v_boot_b,
+            g_boot_b,
+            rank_boot_ego_b,
+            cp_boot_b,
+            rms_st,
+            p_bc,
+            p_rho_base,
+            p_target_head,
+        ):
             # Transpose (T, B, ...) -> (B, T, ...)
             traj_bt = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), traj_tb)
 
@@ -694,11 +799,78 @@ def train_rl_v6(
                 round_ended=traj_bt["round_ended"],
                 lambda_intra=cfg.rnad.lambda_intra,
                 lambda_inter=cfg.rnad.lambda_inter,
+                terminated=traj_bt["terminated"],
+                truncated=traj_bt["truncated"],
             )  # (envs_per_dev, T, 4, 4)
 
             b_idx = jnp.arange(envs_per_dev, dtype=jnp.int32)[:, None]
             t_idx = jnp.arange(cfg.num_steps, dtype=jnp.int32)[None, :]
             cp_bt = traj_bt["current_player"].astype(jnp.int32)
+
+            if use_public:
+                # Public target network: apply the Polyak rank head to the NEXT state's
+                # global readout. The rollout stores g_t; g_{t+1} is the shifted sequence,
+                # with g_boot at the final state. Rotate ego -> absolute using cp_{t+1}.
+                g_bt = traj_bt["g"]
+                cp_boot = cp_boot_b.astype(jnp.int32)
+                g_next = jnp.concatenate([g_bt[:, 1:, :], g_boot_b[:, None, :]], axis=1)
+                cp_next = jnp.concatenate([cp_bt[:, 1:], cp_boot[:, None]], axis=1)
+                rank_probs_ego_next = apply_rank_head(p_target_head, g_next)
+                rank_probs_abs_next = _rotate_ego_to_abs(rank_probs_ego_next, cp_next)
+                rank_probs_ego_t = traj_bt["rank_probs_ego"]
+                rank_probs_abs_t = _rotate_ego_to_abs(rank_probs_ego_t, cp_bt)
+                # Tail bootstrap must use the Polyak target head at s_T, not the
+                # pre-update online head; otherwise a trailing partial round is
+                # regressed toward its own old prediction at the window edge.
+                rank_boot_target_ego = apply_rank_head(p_target_head, g_boot_b)
+                rank_boot_target_abs = _rotate_ego_to_abs(rank_boot_target_ego, cp_boot)
+                if cfg.rnad.grp_bootstrap_target:
+                    # Public fallback: the frozen GRP table prior is stronger than
+                    # the local head on the held-out shards (CE 1.10 vs 1.17+).
+                    next_target_4x4 = traj_bt["grp_ema_next_4x4"]
+                    boot_target_4x4 = traj_bt["grp_ema_next_4x4"][:, -1]
+                else:
+                    next_target_4x4 = rank_probs_abs_next
+                    boot_target_4x4 = rank_boot_target_abs
+                targets_policy_4x4 = calculate_dual_rate_simplex_td_lambda(
+                    v_oracle_4x4=rank_probs_abs_t,
+                    v_bootstrap_4x4=boot_target_4x4,
+                    grp_ema_next_4x4=next_target_4x4,
+                    terminal_rank_4x4=traj_bt["term_rank_4x4"],
+                    dones=traj_bt["done"],
+                    round_ended=traj_bt["round_ended"],
+                    lambda_intra=cfg.rnad.lambda_intra,
+                    lambda_inter=cfg.rnad.lambda_inter,
+                    terminated=traj_bt["terminated"],
+                    truncated=traj_bt["truncated"],
+                )
+                targets_policy_ego = _rotate_abs_to_ego(targets_policy_4x4, cp_bt)
+                delta_u_policy = jnp.sum((targets_policy_ego - rank_probs_ego_t) * traj_bt["w_table_ego"], axis=-1)
+                raw_adv_policy = delta_u_policy[..., 0]
+                v_target_policy = raw_adv_policy + traj_bt["v_me"]
+            else:
+                rank_probs_ego_t = traj_bt["rank_probs_ego"]
+                targets_policy_ego = jnp.zeros_like(rank_probs_ego_t)
+                raw_adv_policy = jnp.zeros_like(traj_bt["v_me"])
+                v_target_policy = jnp.zeros_like(traj_bt["v_me"])
+
+            # Standard true-return advantage (optional): turn-based GAE on the
+            # exact terminal utility, with the public v_me as the baseline.
+            # The distribution target above is still used for the rank CE.
+            gae_valid = jnp.ones_like(traj_bt["done"])
+            if use_public and cfg.rnad.use_gae_advantage:
+                adv_gae, ret_gae, valid_gae = calculate_turn_based_gae(
+                    rewards=traj_bt["rewards"],
+                    values=traj_bt["v_me"],
+                    dones=traj_bt["done"],
+                    current_players=cp_bt,
+                    gamma=float(cfg.rnad.gamma),
+                    gae_lambda=float(cfg.rnad.gae_lambda),
+                )
+                act_idx = cp_bt[..., None]
+                raw_adv_policy = jnp.take_along_axis(adv_gae, act_idx, axis=-1)[..., 0]
+                v_target_policy = jnp.take_along_axis(ret_gae, act_idx, axis=-1)[..., 0]
+                gae_valid = jnp.take_along_axis(valid_gae, act_idx, axis=-1)[..., 0]
 
             win_ego, score_delta_ego, aux_valid = compute_round_outcome_targets(
                 scores_curr=traj_bt["scores_curr"],
@@ -718,28 +890,37 @@ def train_rl_v6(
                 round_valid = jnp.where(comp_cnt > 0.5, aux_valid, jnp.ones_like(aux_valid))
             else:
                 round_valid = jnp.ones_like(aux_valid)
-            active_mask = base_active & round_valid
+            # The public path uses every non-forced learning step; the target network's
+            # tail bootstrap is valid, so the old global round mask is not applied to
+            # the policy/value update (it is still used by the Oracle auxiliary heads).
+            if use_public:
+                active_mask = base_active & gae_valid if cfg.rnad.use_gae_advantage else base_active
+            else:
+                active_mask = base_active & round_valid
 
-            # Ego-frame target utility shift relative to frozen GRP_base(s_t) and advantage via delta_u_head
+            # Legacy privileged-Oracle auxiliary targets (not used by the public policy).
             ego_seats = (cp_bt[:, :, None] + jnp.arange(4, dtype=jnp.int32)[None, None, :]) % 4
             targets_ego = targets_4x4[b_idx[:, :, None], t_idx[:, :, None], ego_seats]
             grp_curr_ego = traj_bt["grp_curr_4x4"][b_idx[:, :, None], t_idx[:, :, None], ego_seats]
             delta_u_target_ego = jnp.sum((targets_ego - grp_curr_ego) * traj_bt["w_table_ego"], axis=-1)
-            raw_adv = delta_u_target_ego[..., 0] - traj_bt["v_delta_u_ego"][..., 0]
+            raw_adv = raw_adv_policy if use_public else delta_u_target_ego[..., 0] - traj_bt["v_delta_u_ego"][..., 0]
 
-            # Honest pre-update Oracle R^2 (overall & late-wall) and mean advantage on completed active steps
+            # Honest pre-update value R^2 (overall & late-wall) and mean advantage.
+            # In the public path y_true MUST be the value target (v_target_policy =
+            # raw_adv + v_me); using delta_u_policy here would make y_true == raw_adv
+            # and force R^2 <= 0 by construction (a logging bug, not value quality).
             cnt_act = jnp.sum(active_mask.astype(jnp.float32))
-            y_true = delta_u_target_ego[..., 0]
+            y_true = v_target_policy if use_public else delta_u_target_ego[..., 0]
             sum_y = jnp.sum(jnp.where(active_mask, y_true, 0.0))
             sum_adv = jnp.sum(jnp.where(active_mask, raw_adv, 0.0))
-            sum_sq_res = jnp.sum(jnp.where(active_mask, raw_adv ** 2, 0.0))
-            sum_y_sq = jnp.sum(jnp.where(active_mask, y_true ** 2, 0.0))
+            sum_sq_res = jnp.sum(jnp.where(active_mask, raw_adv**2, 0.0))
+            sum_y_sq = jnp.sum(jnp.where(active_mask, y_true**2, 0.0))
 
             late_mask = active_mask & (traj_bt["scalars"][..., 15] < (25.0 / 70.0))
             cnt_late = jnp.sum(late_mask.astype(jnp.float32))
             sum_y_late = jnp.sum(jnp.where(late_mask, y_true, 0.0))
-            sum_res_late = jnp.sum(jnp.where(late_mask, raw_adv ** 2, 0.0))
-            sum_y2_late = jnp.sum(jnp.where(late_mask, y_true ** 2, 0.0))
+            sum_res_late = jnp.sum(jnp.where(late_mask, raw_adv**2, 0.0))
+            sum_y2_late = jnp.sum(jnp.where(late_mask, y_true**2, 0.0))
 
             comp_frac = jnp.mean(aux_valid.astype(jnp.float32))
             bel_pred_mean = jnp.mean(traj_bt["belief_pred_mean"])
@@ -758,11 +939,11 @@ def train_rl_v6(
             denom_act = jnp.maximum(cnt_act, 1.0)
             y_mean = sum_y / denom_act
             adv_mean = sum_adv / denom_act
-            ss_tot = jnp.maximum(sum_y_sq - cnt_act * (y_mean ** 2), 1e-8)
+            ss_tot = jnp.maximum(sum_y_sq - cnt_act * (y_mean**2), 1e-8)
             oracle_r2 = jnp.where(cnt_act > 1.5, 1.0 - (sum_sq_res / ss_tot), jnp.array(0.0, dtype=jnp.float32))
 
             y_mean_late = sum_y_late / jnp.maximum(cnt_late, 1.0)
-            ss_tot_late = jnp.maximum(sum_y2_late - cnt_late * (y_mean_late ** 2), 1e-8)
+            ss_tot_late = jnp.maximum(sum_y2_late - cnt_late * (y_mean_late**2), 1e-8)
             oracle_r2_late = jnp.where(
                 cnt_late > 1.5, 1.0 - (sum_res_late / ss_tot_late), jnp.array(0.0, dtype=jnp.float32)
             )
@@ -825,37 +1006,42 @@ def train_rl_v6(
             else:
                 keep_keys.extend(["river_tokens", "river_tile_ids", "river_valid_mask", "w_opp_5d"])
             if precompute_bc_rho:
-                keep_keys.extend([
-                    "river_tokens",
-                    "river_tile_ids",
-                    "river_valid_mask",
-                    "last_draw_type",
-                    "is_last_draw_red",
-                    "target_type",
-                    "target_is_red",
-                    "delta_u_ron_3opp",
-                    "delta_u_ron_87",
-                    "delta_u_agari_3",
-                    "delta_u_ryuukyoku",
-                    "call_threat_plane",
-                    "action",
-                    "old_log_prob",
-                    "legal_mask",
-                ])
-            flat = {
-                k: traj_bt[k].reshape((n_per_dev,) + traj_bt[k].shape[2:])
-                for k in dict.fromkeys(keep_keys)
-            }
+                keep_keys.extend(
+                    [
+                        "river_tokens",
+                        "river_tile_ids",
+                        "river_valid_mask",
+                        "last_draw_type",
+                        "is_last_draw_red",
+                        "target_type",
+                        "target_is_red",
+                        "delta_u_ron_3opp",
+                        "delta_u_ron_87",
+                        "delta_u_agari_3",
+                        "delta_u_ryuukyoku",
+                        "call_threat_plane",
+                        "action",
+                        "old_log_prob",
+                        "legal_mask",
+                    ]
+                )
+            flat = {k: traj_bt[k].reshape((n_per_dev,) + traj_bt[k].shape[2:]) for k in dict.fromkeys(keep_keys)}
             flat["targets_4x4"] = targets_4x4.reshape((n_per_dev, 4, 4))
             flat["delta_u_target_ego"] = delta_u_target_ego.reshape((n_per_dev, 4))
             flat["round_valid"] = round_valid.reshape((n_per_dev,))
             flat["win_ego"] = win_ego.reshape((n_per_dev,))
             flat["score_delta_ego"] = score_delta_ego.reshape((n_per_dev, 4))
             flat["aux_valid"] = aux_valid.reshape((n_per_dev,))
+            # Public value/rank targets (zero in the legacy path; the loss branches).
+            flat["v_me"] = traj_bt["v_me"].reshape((n_per_dev,))
+            flat["v_target"] = v_target_policy.reshape((n_per_dev,))
+            flat["rank_probs_ego"] = rank_probs_ego_t.reshape((n_per_dev, 4, 4))
+            flat["target_rank_probs_ego"] = targets_policy_ego.reshape((n_per_dev, 4, 4))
 
             if precompute_bc_rho:
                 flat["adv_scaled"] = scaled_adv.reshape((n_per_dev,))
-                flat["is_learn_eff"] = (traj_bt["is_learn"] & round_valid).reshape((n_per_dev,))
+                policy_learn_mask = traj_bt["is_learn"] if use_public else (traj_bt["is_learn"] & round_valid)
+                flat["is_learn_eff"] = policy_learn_mask.reshape((n_per_dev,))
 
                 def _eval_bc_rho_chunk(_, chunk):
                     mask_c = chunk["legal_mask"]
@@ -910,10 +1096,7 @@ def train_rl_v6(
                     "delta_u_ron_87",
                     "legal_mask",
                 )
-                chunk_in = {
-                    k: flat[k].reshape((n_chunks, prep_chunk) + flat[k].shape[1:])
-                    for k in chunk_keys
-                }
+                chunk_in = {k: flat[k].reshape((n_chunks, prep_chunk) + flat[k].shape[1:]) for k in chunk_keys}
                 _, (bc_lg_c, log_rho_c) = jax.lax.scan(_eval_bc_rho_chunk, None, chunk_in)
                 flat["bc_logits"] = bc_lg_c.reshape((n_per_dev, Action.NUM_ACTION))
                 flat["log_rho"] = log_rho_c.reshape((n_per_dev, Action.NUM_ACTION))
@@ -922,12 +1105,8 @@ def train_rl_v6(
                 ron_overflow = jnp.bool_(False)
             else:
                 eff_ron_k_max = max(int(cfg.rnad.ron_k_max), 2 * n_per_dev)
-                rsnap_flat = jax.tree_util.tree_map(
-                    lambda x: x.reshape((n_per_dev,) + x.shape[2:]), traj_bt["rsnap"]
-                )
-                y_ron, y_sb, y_ct, y_ten, ron_overflow = compute_sparse_belief_labels(
-                    rsnap_flat, k_max=eff_ron_k_max
-                )
+                rsnap_flat = jax.tree_util.tree_map(lambda x: x.reshape((n_per_dev,) + x.shape[2:]), traj_bt["rsnap"])
+                y_ron, y_sb, y_ct, y_ten, ron_overflow = compute_sparse_belief_labels(rsnap_flat, k_max=eff_ron_k_max)
                 if use_pmap:
                     ron_overflow = jax.lax.pmax(ron_overflow.astype(jnp.int32), axis_name="devices") > 0
                 flat["y_ron"] = y_ron
@@ -1016,9 +1195,12 @@ def train_rl_v6(
             mb,
             shield_lam,
             ron_overflow,
+            alpha_rnad,
+            entropy_coef,
         ):
             # 1. Belief Update (frozen by default; if enabled, guarded against ron_k_max overflow)
             if not cfg.rnad.freeze_belief:
+
                 def bel_loss_fn(p):
                     out = belief_net.apply(
                         p,
@@ -1104,7 +1286,27 @@ def train_rl_v6(
                         learning_seat_mask=mb["is_learn_eff"],
                         cfg=cfg.rnad,
                         shield_lambda=shield_lam,
+                        alpha_rnad=alpha_rnad,
+                        entropy_coef=entropy_coef,
                     )
+                    if use_public:
+                        mask = mb["legal_mask"].astype(jnp.bool_)
+                        num_legal = jnp.sum(mask.astype(jnp.int32), axis=-1)
+                        value_active = num_legal >= 2
+                        v = aux["v_me"]
+                        value_loss = 0.5 * masked_mean((v - mb["v_target"]) ** 2, value_active)
+                        rank_probs = aux["rank_probs_ego"]
+                        rank_ce_per = -jnp.mean(
+                            jnp.sum(
+                                mb["target_rank_probs_ego"] * jnp.log(jnp.clip(rank_probs, 1e-7, 1.0)),
+                                axis=-1,
+                            ),
+                            axis=-1,
+                        )  # mean over the 4 ego seats -> (mb,)
+                        rank_ce = masked_mean(rank_ce_per, value_active)
+                        loss = loss + float(cfg.rnad.value_coef) * value_loss + float(cfg.rnad.rank_coef) * rank_ce
+                        pm["value_loss"] = value_loss
+                        pm["rank_ce"] = rank_ce
                     pm["beta_risk"] = aux["beta_risk"]
                     pm["beta_offense"] = aux["beta_offense"]
                     return loss, pm
@@ -1164,6 +1366,18 @@ def train_rl_v6(
     params_bc_exec = _rep(params_bc)
     params_rho_base = _rep(params_rho_base)
     rms_state = _rep(rms_state)
+    # Public Polyak target head (rank/value). Replicated if pmap. The legacy path gets a
+    # one-element dummy PyTree so pmap still has a mapped (unused) argument.
+    if use_public:
+        params_target_head = extract_rank_head(params_pi)
+    else:
+        _dummy_head = {
+            "rank_value_hidden": jnp.zeros((1,), dtype=jnp.float32),
+            "rank_head": jnp.zeros((1,), dtype=jnp.float32),
+        }
+        params_target_head = _rep(_dummy_head) if use_pmap else _dummy_head
+    if use_public and resume_state is not None and resume_state.get("params_target_head") is not None:
+        params_target_head = _rep(jax.device_put(resume_state["params_target_head"]))
 
     def _save_resume_ckpt(completed_upd: int) -> None:
         if checkpoint_path is None:
@@ -1176,6 +1390,7 @@ def train_rl_v6(
             "params_oracle": _unrep(params_oracle),
             "params_b_fast": _unrep(params_b_fast),
             "params_b_ema": _unrep(params_b_ema),
+            "params_target_head": _unrep(params_target_head) if use_public else None,
             "opt_pi": _unrep(opt_pi),
             "opt_oracle": _unrep(opt_oracle),
             "opt_belief": _unrep(opt_belief),
@@ -1227,7 +1442,6 @@ def train_rl_v6(
     t_rl_start = time.perf_counter()
     last_eff_lr: Optional[float] = None
     cached_opp_key: Optional[int] = None
-    cached_opp_host: Any = None
     cached_opp_exec: Any = None
     warmup_unlocked = start_update >= int(cfg.rnad.warmup_updates)
     extra_warmup_used = 0
@@ -1322,21 +1536,40 @@ def train_rl_v6(
             opt_pi = set_injected_lr(opt_pi, eff_lr, n_devices=n_devices if use_pmap else 1)
             last_eff_lr = eff_lr
 
-        # Per-Rollout Single-Snapshot PFSP sampling (50% permanent BC anchor + cached device weights)
-        if len(pfsp_pool) > 1 and np_rng.random() < 0.50:
+        # Per-Rollout single-snapshot opponent. PSRO passes an explicit population +
+        # meta-strategy; otherwise the legacy 50% BC / 50% FIFO pool is used.
+        if opponent_pool is not None and opponent_meta is not None and len(opponent_pool) > 0:
+            p = np.asarray(opponent_meta, dtype=np.float64).reshape(-1)
+            if p.size != len(opponent_pool):
+                raise ValueError(f"opponent_meta has {p.size} weights for {len(opponent_pool)} opponents")
+            p = np.clip(p, 0.0, None)
+            p = p / max(p.sum(), 1e-12)
+            opp_idx = int(np_rng.choice(len(opponent_pool), p=p))
+            chosen_opp = opponent_pool[opp_idx]
+            if cached_opp_key != id(chosen_opp):
+                cached_opp_key = id(chosen_opp)
+                cached_opp_exec = _rep(jax.device_put(chosen_opp))
+            params_opp = cached_opp_exec
+        elif len(pfsp_pool) > 1 and np_rng.random() < 0.50:
             params_opp = params_bc_exec
         else:
             opp_idx = int(np_rng.integers(0, len(pfsp_pool)))
             chosen_opp = pfsp_pool[opp_idx]
             if cached_opp_key != id(chosen_opp):
-                cached_opp_host = chosen_opp
                 cached_opp_key = id(chosen_opp)
                 cached_opp_exec = _rep(jax.device_put(chosen_opp))
             params_opp = cached_opp_exec
 
         rng, k_roll = jax.random.split(rng)
         k_roll_exec = shard_for_pmap(jax.random.split(k_roll, n_devices), n_devices) if use_pmap else k_roll
-        env_state, traj_tb, v_boot_b = rollout_fn(
+        (
+            env_state,
+            traj_tb,
+            v_boot_b,
+            g_boot_b,
+            rank_boot_ego_b,
+            cp_boot_b,
+        ) = rollout_fn(
             env_state,
             params_pi,
             params_opp,
@@ -1371,7 +1604,15 @@ def train_rl_v6(
             bel_pred_mean_arr,
             ron_overflow_flag,
         ) = prepare_fn(
-            traj_tb, v_boot_b, rms_state, params_bc_exec, params_rho_base
+            traj_tb,
+            v_boot_b,
+            g_boot_b,
+            rank_boot_ego_b,
+            cp_boot_b,
+            rms_state,
+            params_bc_exec,
+            params_rho_base,
+            params_target_head,
         )
         ron_overflow_host = bool(np.asarray(jax.device_get(_unrep(ron_overflow_flag))))
         if ron_overflow_host and verbose:
@@ -1385,6 +1626,16 @@ def train_rl_v6(
         progress = 0.0 if in_warmup else min(1.0, float(phase2_step) / float(phase2_total))
         shield_lam_val = compute_shield_lambda(progress, cfg.rnad)
         shield_lam = _rep(jnp.asarray(shield_lam_val, dtype=jnp.float32))
+        alpha_val = (
+            linear_schedule(cfg.rnad.alpha_rnad_start, cfg.rnad.alpha_rnad_end, progress)
+            if use_public
+            else float(cfg.rnad.alpha_rnad)
+        )
+        entropy_val = (
+            linear_schedule(cfg.rnad.entropy_coef_start, cfg.rnad.entropy_coef_end, progress)
+            if use_public
+            else float(cfg.rnad.entropy_coef)
+        )
 
         upd_metrics_acc: Dict[str, List[float]] = {}
         all_finite = True
@@ -1498,6 +1749,8 @@ def train_rl_v6(
                         mb,
                         shield_lam,
                         ron_overflow_flag,
+                        alpha_val,
+                        entropy_val,
                     )
                     m_single = _unrep(m_dict)
                     if float(m_single["finite_grads"]) < 0.5:
@@ -1532,6 +1785,15 @@ def train_rl_v6(
                 ("beta_offense", 0.0),
             ):
                 upd_metrics_acc[mk] = [mv]
+        if use_public:
+            # Polyak target head: lag the public rank/value head by value_target_tau.
+            online_head = extract_rank_head(params_pi)
+            _tau = float(cfg.rnad.value_target_tau)
+            params_target_head = jax.tree_util.tree_map(
+                lambda t, o: (1.0 - _tau) * t + _tau * o,
+                params_target_head,
+                online_head,
+            )
         _t = _prof_mark(_marks, "policy_update", _t)
 
         jax.block_until_ready((params_pi, params_oracle))
@@ -1594,6 +1856,7 @@ def train_rl_v6(
                             "opt_belief": _unrep(opt_belief),
                             "params_b_ema": _unrep(params_b_ema),
                             "rms_state": _unrep(rms_state),
+                            "params_target_head": _unrep(params_target_head) if use_public else None,
                         },
                     )
             elif extra_warmup_used < max_extra_warmup:
@@ -1638,10 +1901,16 @@ def train_rl_v6(
                     opt_belief = _rep(restored["opt_belief"])
                     params_b_ema = _rep(restored["params_b_ema"])
                     rms_state = _rep(restored["rms_state"])
+                    if use_public and restored.get("params_target_head") is not None:
+                        params_target_head = _rep(jax.device_put(restored["params_target_head"]))
                     last_eff_lr = None
                 if report.action_taken == "abort":
                     aborted = True
-            elif report.healthy and healer.is_snapshot_safe(summary) and ((upd + 1) % max(int(cfg.rnad.audit_interval), 1) == 0):
+            elif report.healthy and healer.is_snapshot_safe(summary):
+                # Snapshot after every successful update, not only every
+                # audit_interval updates: a BR as short as 8-80 updates must be
+                # able to roll back to the latest healthy iterate, and the
+                # Polyak target head must roll back with the online policy.
                 healer.save_checkpoint(
                     upd + 1,
                     {
@@ -1654,6 +1923,7 @@ def train_rl_v6(
                         "opt_belief": _unrep(opt_belief),
                         "params_b_ema": _unrep(params_b_ema),
                         "rms_state": _unrep(rms_state),
+                        "params_target_head": _unrep(params_target_head) if use_public else None,
                     },
                 )
         _t = _prof_mark(_marks, "health", _t)
@@ -1693,7 +1963,7 @@ def train_rl_v6(
                 f"p_rii={summary.get('p_riichi_legal', 0.0):.3f}(n={int(summary.get('n_riichi_legal', 0.0))}) "
                 f"rii_pg={summary.get('riichi_pg', 0.0):+.4f} p_call={summary.get('p_call_legal', 0.0):.3f} "
                 f"b_r={summary.get('beta_risk', 0.0):.3f} b_o={summary.get('beta_offense', 0.0):.3f} | "
-                f"ETA={eta_s/60:.1f}m{heal_str}",
+                f"ETA={eta_s / 60:.1f}m{heal_str}",
                 flush=True,
             )
 
@@ -1730,4 +2000,6 @@ def train_rl_v6(
         oracle_params=final_ora,
         outer_snapshots=list(outer_snapshots),
         history=history,
+        aborted=bool(aborted),
+        completed_updates=int(start_update + len(history)),
     )

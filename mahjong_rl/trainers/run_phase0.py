@@ -12,12 +12,12 @@ Enforces all Sovereign-Mahjong V6 mathematical & evaluation gates:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import json
-from pathlib import Path
 import pickle
 import time
-from typing import Any, Dict, List, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -26,7 +26,6 @@ import numpy as np
 import mahjax
 from mahjong_rl.algo.sovereign_v6 import (
     compute_binary_roc_auc,
-    compute_birkhoff_error,
     compute_brier_4rank,
     compute_ece_4rank,
     masked_categorical_log_probs,
@@ -139,7 +138,9 @@ def evaluate_belief_val(
     y_c = np.concatenate(all_y_ct, axis=0)
 
     eps = 1e-7
-    deal_bce = float(-np.mean(y_d * np.log(np.clip(p_d, eps, 1.0)) + (1.0 - y_d) * np.log(np.clip(1.0 - p_d, eps, 1.0))))
+    deal_bce = float(
+        -np.mean(y_d * np.log(np.clip(p_d, eps, 1.0)) + (1.0 - y_d) * np.log(np.clip(1.0 - p_d, eps, 1.0)))
+    )
     mean_pred = float(np.mean(p_d))
     mean_true = float(np.mean(y_d))
     return {
@@ -169,11 +170,29 @@ def evaluate_bc_val(
     if verbose:
         print(f"[Phase 0-C BC] Evaluating {len(val_shards)} held-out validation shard(s)...", flush=True)
     req_keys = (
-        "planes", "scalars", "river_tokens", "river_tile_ids", "river_valid_mask",
-        "last_draw_type", "is_last_draw_red", "target_type", "target_is_red",
-        "action", "action_mask", "current_player", "w_table_abs",
-        "table_scores", "table_round_num", "table_round_limit",
-        "table_honba", "table_kyotaku", "table_dealer", "table_init_wind", "table_wall_rem",
+        "planes",
+        "scalars",
+        "river_tokens",
+        "river_tile_ids",
+        "river_valid_mask",
+        "last_draw_type",
+        "is_last_draw_red",
+        "target_type",
+        "target_is_red",
+        "action",
+        "action_mask",
+        "current_player",
+        "w_table_abs",
+        "final_rank_matrix_4x4",
+        "grp_features",
+        "table_scores",
+        "table_round_num",
+        "table_round_limit",
+        "table_honba",
+        "table_kyotaku",
+        "table_dealer",
+        "table_init_wind",
+        "table_wall_rem",
     )
 
     @jax.jit
@@ -210,7 +229,34 @@ def evaluate_bc_val(
         preds = jnp.argmax(jnp.where(mask, logits, -1e9), axis=-1)
         top1 = masked_mean((preds == actions).astype(jnp.float32), active)
         ent = masked_mean(masked_entropy(logits, mask), active)
-        return nll, top1, ent, aux["beta_risk"], aux["beta_offense"]
+
+        # Public rank/value head validation (same absolute -> ego rotation as BC training).
+        term_abs = batch["final_rank_matrix_4x4"].astype(jnp.float32)
+        cp = batch["current_player"].astype(jnp.int32)
+        order = (jnp.arange(4, dtype=jnp.int32)[None, :] + cp[:, None]) % 4
+        term_ego = jnp.take_along_axis(term_abs, order[:, :, None], axis=1)
+        probs = aux["rank_probs_ego"]
+        rank_ce = -jnp.mean(jnp.sum(term_ego * jnp.log(jnp.clip(probs, 1e-7, 1.0)), axis=-1))
+        rank_brier = jnp.mean(jnp.sum((probs - term_ego) ** 2, axis=-1))
+        rank_acc = jnp.mean((jnp.argmax(term_ego, axis=-1) == jnp.argmax(probs, axis=-1)).astype(jnp.float32))
+        grp_probs = grp_model.apply(grp_params, batch["grp_features"])
+        grp_ego = jnp.take_along_axis(grp_probs, order[:, :, None], axis=1)
+        grp_ce = -jnp.mean(jnp.sum(term_ego * jnp.log(jnp.clip(grp_ego, 1e-7, 1.0)), axis=-1))
+        head_vs_grp_ce = -jnp.mean(jnp.sum(grp_ego * jnp.log(jnp.clip(probs, 1e-7, 1.0)), axis=-1))
+        return (
+            nll,
+            top1,
+            ent,
+            aux["beta_risk"],
+            aux["beta_offense"],
+            rank_ce,
+            rank_brier,
+            rank_acc,
+            probs,
+            term_ego,
+            grp_ce,
+            head_vs_grp_ce,
+        )
 
     loader = ShardBatchLoader(
         val_shards,
@@ -220,18 +266,32 @@ def evaluate_bc_val(
         keys=req_keys,
     )
     nlls, accs, ents = [], [], []
+    rank_ces, rank_briers, rank_accs, rank_eces = [], [], [], []
+    grp_ces, head_vs_grp_ces = [], []
     b_risk = b_off = 0.0
     for b_np in loader:
         b = {k: jnp.asarray(b_np[k]) for k in req_keys}
-        nll, acc, ent, br, bo = eval_step(b)
+        nll, acc, ent, br, bo, rce, rbrier, racc, rprobs, rterm, gce, hvg = eval_step(b)
         nlls.append(float(nll))
         accs.append(float(acc))
         ents.append(float(ent))
+        rank_ces.append(float(rce))
+        rank_briers.append(float(rbrier))
+        rank_accs.append(float(racc))
+        grp_ces.append(float(gce))
+        head_vs_grp_ces.append(float(hvg))
+        rank_eces.append(compute_ece_4rank(np.asarray(jax.device_get(rprobs)), np.asarray(jax.device_get(rterm))))
         b_risk, b_off = float(br), float(bo)
     return {
         "val_bc_nll": float(np.mean(nlls)),
         "val_bc_top1_acc": float(np.mean(accs)),
         "val_bc_entropy": float(np.mean(ents)),
+        "val_rank_ce": float(np.mean(rank_ces)),
+        "val_rank_brier": float(np.mean(rank_briers)),
+        "val_rank_acc": float(np.mean(rank_accs)),
+        "val_rank_ece": float(np.mean(rank_eces)),
+        "val_grp_ce": float(np.mean(grp_ces)),
+        "val_head_vs_grp_ce": float(np.mean(head_vs_grp_ces)),
         "learned_beta_risk": b_risk,
         "learned_beta_offense": b_off,
     }
@@ -255,7 +315,10 @@ def main() -> None:
         raise SystemExit(f"Need > {args.val_shards} shards in {args.shard_dir}, found {len(all_shards)}")
     train_shards = all_shards[: -args.val_shards]
     val_shards = all_shards[-args.val_shards :]
-    print(f"[Phase 0] Devices={jax.devices()} | train_shards={len(train_shards)} | val_shards={len(val_shards)}", flush=True)
+    print(
+        f"[Phase 0] Devices={jax.devices()} | train_shards={len(train_shards)} | val_shards={len(val_shards)}",
+        flush=True,
+    )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     report: Dict[str, Any] = {
@@ -300,7 +363,10 @@ def main() -> None:
     t2 = time.perf_counter()
     model_cfg = ModelConfig()
     bc_cfg = BCConfig(model=model_cfg, num_epochs=args.bc_epochs, batch_size=512, suit_augment=True, seed=args.seed)
-    print(f"\n=== Phase 0-C: Training Strictly Isomorphic SovereignPolicyNet BC ({bc_cfg.num_epochs} epochs) ===", flush=True)
+    print(
+        f"\n=== Phase 0-C: Training Strictly Isomorphic SovereignPolicyNet BC ({bc_cfg.num_epochs} epochs) ===",
+        flush=True,
+    )
     pol_model, pol_params, bc_hist = train_bc(
         train_shards,
         belief_model=bel_model,
@@ -332,7 +398,7 @@ def main() -> None:
         seed=2026,
     )
     print(
-        f"\n=== Strict Duplicate 1v3 Full-Hanchan Eval ({4*args.eval_walls} games per rule vs rule_based_player) ===",
+        f"\n=== Strict Duplicate 1v3 Full-Hanchan Eval ({4 * args.eval_walls} games per rule vs rule_based_player) ===",
         flush=True,
     )
     eval_results: Dict[str, Dict[str, float]] = {}
@@ -357,8 +423,8 @@ def main() -> None:
         eval_results[rule_name] = res
         print(
             f"  [{rule_name:11s}] pt={res['tenhou_pt_mean']:+.2f} ± {res['tenhou_pt_ci95']:.2f} | "
-            f"avg_rank={res['avg_rank']:.3f} | 1st={res['rank_1_rate']*100:.1f}% 4th={res['rank_4_rate']*100:.1f}% | "
-            f"hora={res['hora_rate']*100:.1f}% deal_in={res['deal_in_rate']*100:.1f}% riichi={res['riichi_rate']*100:.1f}% meld={res['meld_rate']*100:.1f}%",
+            f"avg_rank={res['avg_rank']:.3f} | 1st={res['rank_1_rate'] * 100:.1f}% 4th={res['rank_4_rate'] * 100:.1f}% | "
+            f"hora={res['hora_rate'] * 100:.1f}% deal_in={res['deal_in_rate'] * 100:.1f}% riichi={res['riichi_rate'] * 100:.1f}% meld={res['meld_rate'] * 100:.1f}%",
             flush=True,
         )
 

@@ -169,6 +169,12 @@ def compute_shield_lambda(progress: float, cfg: RNaDConfig) -> float:
     )
 
 
+def linear_schedule(start: float, end: float, progress: float) -> float:
+    """Linear annealing from `start` at progress 0 to `end` at progress 1."""
+    p = float(np.clip(progress, 0.0, 1.0))
+    return float(start + (end - start) * p)
+
+
 def compute_policy_loss_v6(
     logits: jnp.ndarray,              # (N, 87) current policy logits
     actions: jnp.ndarray,             # (N,) int32
@@ -180,14 +186,23 @@ def compute_policy_loss_v6(
     learning_seat_mask: jnp.ndarray,  # (N,) bool (excludes PFSP frozen opponent seats)
     cfg: RNaDConfig,
     shield_lambda: float,
+    alpha_rnad: float | None = None,
+    entropy_coef: float | None = None,
 ) -> Tuple[jnp.ndarray, Dict[str, jnp.ndarray]]:
     """Compute Clean Unbiased Asymmetric PPO + R-NaD KL Magnet + Triple-Armor Safety Shield.
 
     Strictly masks out BOTH non-learning seats AND forced-move steps (`num_legal <= 1`).
+    `alpha_rnad` / `entropy_coef` may be overridden by the Stage-1 annealing schedule.
     """
     mask = legal_mask.astype(jnp.bool_)
     num_legal = jnp.sum(mask.astype(jnp.int32), axis=-1)
     active_mask = learning_seat_mask.astype(jnp.bool_) & (num_legal >= 2)
+    alpha = jnp.asarray(
+        cfg.alpha_rnad if alpha_rnad is None else alpha_rnad, dtype=jnp.float32
+    )
+    ent_coef = jnp.asarray(
+        cfg.entropy_coef if entropy_coef is None else entropy_coef, dtype=jnp.float32
+    )
 
     log_pi = masked_categorical_log_probs(logits, mask)  # (N, 87)
     pi_probs = jnp.where(mask, jnp.exp(log_pi), 0.0)
@@ -206,7 +221,7 @@ def compute_policy_loss_v6(
 
     # 2. R-NaD exact forward KL magnet: alpha_rnad * KL(pi || rho_k)
     kl_rnad = masked_kl_divergence(pi_probs, log_pi, log_rho, mask)
-    rnad_loss = float(cfg.alpha_rnad) * masked_mean(kl_rnad, active_mask)
+    rnad_loss = alpha * masked_mean(kl_rnad, active_mask)
 
     # 3. Triple-Armor Softened Support-Set Safety Shield
     #    pi_bc_soft = softmax(bc_logits / T_soft), T_soft = 1.8
@@ -221,7 +236,7 @@ def compute_policy_loss_v6(
     shield_loss = jnp.asarray(shield_lambda, dtype=jnp.float32) * masked_mean(shield_per_step, active_mask)
 
     entropy = masked_mean(masked_entropy(logits, mask), active_mask)
-    ent_bonus = -float(cfg.entropy_coef) * entropy
+    ent_bonus = -ent_coef * entropy
     total_loss = ppo_loss + rnad_loss + shield_loss + ent_bonus
 
     # Diagnostics (strictly over active_mask)

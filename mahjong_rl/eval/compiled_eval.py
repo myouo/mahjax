@@ -32,6 +32,7 @@ from mahjong_rl.algo.utility import (
     W_PHOENIX_7D,
     build_opponent_utility_features,
     make_homogeneous_table,
+    resolve_rule,
     rotate_utility_matrix_ego,
 )
 from mahjong_rl.config import EvalConfig
@@ -80,7 +81,13 @@ class CompiledDuplicateEvaluator:
         self.grp_params = jax.tree_util.tree_map(
             lambda x: np.asarray(jax.device_get(x)), grp_base_params
         )
-        self.rank_pts_arr = jnp.asarray(eval_cfg.rank_points, dtype=jnp.float32)
+        self.rule_spec = resolve_rule(eval_cfg.rule_name)
+        raw_rank_points = (
+            self.rule_spec.raw if eval_cfg.rank_points is None else eval_cfg.rank_points
+        )
+        self.rank_pts_arr = jnp.asarray(raw_rank_points, dtype=jnp.float32)
+        self.pt_null = float(np.mean(np.asarray(raw_rank_points, dtype=np.float32)))
+        self.pt_spread = float(raw_rank_points[0] - raw_rank_points[3])
         self.w_default_prior = W_PHOENIX_7D
         self.is_known = jnp.full((3,), 1.0 if opp_rules_known else 0.0, dtype=jnp.float32)
 
@@ -170,20 +177,20 @@ class CompiledDuplicateEvaluator:
 
         max_steps = int(eval_cfg.max_steps)
 
-        def chunk_params(c_pol, c_bel, b_pol, b_bel, w_rule, ik, ss):
+        def chunk_params(c_pol, c_bel, b_pol, b_bel, w_rule, rank_pts, ik, ss):
             def joint(s, k1, k2):
                 return _joint_params(s, k1, k2, c_pol, c_bel, b_pol, b_bel, w_rule)
 
             return play_duplicate_chunk_joint(
-                self.env, joint, self.rank_pts_arr, ik, ss, max_steps
+                self.env, joint, rank_pts, ik, ss, max_steps
             )
 
-        def chunk_rule(c_pol, c_bel, w_rule, ik, ss):
+        def chunk_rule(c_pol, c_bel, w_rule, rank_pts, ik, ss):
             def joint(s, k1, k2):
                 return _joint_rule(s, k1, k2, c_pol, c_bel, w_rule)
 
             return play_duplicate_chunk_joint(
-                self.env, joint, self.rank_pts_arr, ik, ss, max_steps
+                self.env, joint, rank_pts, ik, ss, max_steps
             )
 
         self._run_params = jax.pmap(chunk_params) if self.use_pmap else jax.jit(chunk_params)
@@ -196,8 +203,10 @@ class CompiledDuplicateEvaluator:
         # (base_pol, base_bel, replicated_pol, replicated_bel) identity cache
         self._cached_base_pmap: Optional[Tuple[Any, Any, Any, Any]] = None
 
-    def _resolve_w(self, w_rule: Any) -> Any:
-        return self.default_w_rule if w_rule is None else jnp.asarray(w_rule, dtype=jnp.float32)
+    def _resolve_w(self, w_rule: Any, rule_spec: Any = None) -> Any:
+        if w_rule is not None:
+            return jnp.asarray(w_rule, dtype=jnp.float32)
+        return rule_spec.w if rule_spec is not None else self.default_w_rule
 
     @staticmethod
     def _to_host(tree: Any) -> Any:
@@ -211,16 +220,25 @@ class CompiledDuplicateEvaluator:
         base_pol: Any = None,
         base_bel: Any = None,
         w_rule: Any = None,
+        rule_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         num_walls = int(self.eval_cfg.num_walls)
         per_launch = self.chunk_walls * self.n_devices
-        w = self._resolve_w(w_rule)
+        rule_spec = resolve_rule(rule_name or self.eval_cfg.rule_name)
+        raw_rank_points = (
+            rule_spec.raw if self.eval_cfg.rank_points is None else self.eval_cfg.rank_points
+        )
+        rank_pts = jnp.asarray(raw_rank_points, dtype=jnp.float32)
+        pt_null = float(np.mean(np.asarray(raw_rank_points, dtype=np.float32)))
+        pt_spread = float(raw_rank_points[0] - raw_rank_points[3])
+        w = self._resolve_w(w_rule, rule_spec)
 
         if self.use_pmap:
             c_pol = replicate_for_pmap(cand_pol, self.n_devices)
             c_bel = replicate_for_pmap(cand_bel, self.n_devices)
             w_exec = replicate_for_pmap(w, self.n_devices)
+            rank_pts_exec = replicate_for_pmap(rank_pts, self.n_devices)
             if mode == "params":
                 if (
                     self._cached_base_pmap is not None
@@ -236,11 +254,13 @@ class CompiledDuplicateEvaluator:
             c_pol = jax.device_put(cand_pol)
             c_bel = jax.device_put(cand_bel)
             w_exec = w
+            rank_pts_exec = rank_pts
             if mode == "params":
                 b_pol = jax.device_put(base_pol)
                 b_bel = jax.device_put(base_bel)
 
         totals_list, ranks_list, pts_list, fin_list = [], [], [], []
+        ids_list = []
         for start in range(0, num_walls, per_launch):
             end = min(start + per_launch, num_walls)
             cnt = end - start
@@ -260,9 +280,11 @@ class CompiledDuplicateEvaluator:
                     self.n_devices,
                 )
                 if mode == "params":
-                    out = self._run_params(c_pol, c_bel, b_pol, b_bel, w_exec, ik_s, ss_s)
+                    out = self._run_params(
+                        c_pol, c_bel, b_pol, b_bel, w_exec, rank_pts_exec, ik_s, ss_s
+                    )
                 else:
-                    out = self._run_rule(c_pol, c_bel, w_exec, ik_s, ss_s)
+                    out = self._run_rule(c_pol, c_bel, w_exec, rank_pts_exec, ik_s, ss_s)
                 t_c, r_c, p_c, f_c = jax.device_get(out)
                 t_c = {
                     k: np.asarray(v).reshape((per_launch,) + np.asarray(v).shape[2:])[:cnt]
@@ -273,9 +295,11 @@ class CompiledDuplicateEvaluator:
                 f_c = np.asarray(f_c, dtype=np.float64).reshape((per_launch, self.num_players))[:cnt]
             else:
                 if mode == "params":
-                    out = self._run_params(c_pol, c_bel, b_pol, b_bel, w_exec, ik, ss)
+                    out = self._run_params(
+                        c_pol, c_bel, b_pol, b_bel, w_exec, rank_pts_exec, ik, ss
+                    )
                 else:
-                    out = self._run_rule(c_pol, c_bel, w_exec, ik, ss)
+                    out = self._run_rule(c_pol, c_bel, w_exec, rank_pts_exec, ik, ss)
                 t_c, r_c, p_c, f_c = jax.device_get(out)
                 t_c = {k: np.asarray(v)[:cnt] for k, v in t_c.items()}
                 r_c = np.asarray(r_c, dtype=np.int32)[:cnt]
@@ -285,45 +309,99 @@ class CompiledDuplicateEvaluator:
             ranks_list.append(r_c)
             pts_list.append(p_c)
             fin_list.append(f_c)
+            ids_list.append(np.arange(start, end, dtype=np.int64))
 
         totals = {k: np.concatenate([t[k] for t in totals_list], axis=0) for k in totals_list[0]}
         rank_idxs_np = np.concatenate(ranks_list, axis=0)
         pts_np = np.concatenate(pts_list, axis=0)
         finished_np = np.concatenate(fin_list, axis=0)
+        wall_ids = np.concatenate(ids_list, axis=0) if ids_list else np.zeros((0,), dtype=np.int64)
 
         wall_done = finished_np.all(axis=1)
         finished_wall_ratio = float(wall_done.mean())
-        eval_mask = wall_done if bool(wall_done.any()) else np.ones((num_walls,), dtype=bool)
-        wall_mean_pts = pts_np[eval_mask].mean(axis=1)
-        pt_mean = float(wall_mean_pts.mean())
-        n_eval_w = int(wall_mean_pts.shape[0])
-        pt_se = float(wall_mean_pts.std(ddof=1) / np.sqrt(max(n_eval_w, 1))) if n_eval_w > 1 else 0.0
-        eval_ranks_np = rank_idxs_np[eval_mask]
+        valid = bool(wall_done.any())
+        itt_wall_mean_pts = pts_np.mean(axis=1)
+        if valid:
+            wall_mean_pts = pts_np[wall_done].mean(axis=1)
+            completed_wall_ids = wall_ids[wall_done]
+            n_eval_w = int(wall_mean_pts.shape[0])
+            pt_mean = float(wall_mean_pts.mean())
+            pt_se = (
+                float(wall_mean_pts.std(ddof=1) / np.sqrt(n_eval_w)) if n_eval_w > 1 else 0.0
+            )
+            eval_ranks_np = rank_idxs_np[wall_done]
+            avg_rank = float(eval_ranks_np.mean() + 1.0)
+            rank_rates = [float((eval_ranks_np == r).mean()) for r in range(4)]
+        else:
+            wall_mean_pts = np.zeros((0,), dtype=np.float64)
+            completed_wall_ids = np.zeros((0,), dtype=np.int64)
+            n_eval_w = 0
+            pt_mean = float("nan")
+            pt_se = float("nan")
+            avg_rank = float("nan")
+            rank_rates = [float("nan")] * 4
+        itt_mean = float(itt_wall_mean_pts.mean()) if itt_wall_mean_pts.size else float("nan")
+        itt_se = (
+            float(itt_wall_mean_pts.std(ddof=1) / np.sqrt(itt_wall_mean_pts.size))
+            if itt_wall_mean_pts.size > 1
+            else float("nan")
+        )
+
         total_games = int(rank_idxs_np.size)
+        used_games = int(wall_done.sum() * self.num_players)
         total_hands = float(np.asarray(totals["hands"]).sum())
         denom_hands = max(total_hands, 1.0)
         total_won = float(np.asarray(totals["won"]).sum())
         total_dealt = float(np.asarray(totals["dealt_in"]).sum())
+        total_pao = float(
+            np.asarray(totals["pao_ron"]).sum() + np.asarray(totals["pao_tsumo"]).sum()
+        )
 
         return {
+            "valid": valid,
+            "rule_name": rule_spec.name,
+            "rule_raw": tuple(float(x) for x in np.asarray(raw_rank_points).tolist()),
+            "pt_null": pt_null,
+            "pt_spread": pt_spread,
             "total_games": float(total_games),
+            "used_games": float(used_games),
             "total_hands": total_hands,
             "finished_game_ratio": float(finished_np.mean()),
             "finished_wall_ratio": finished_wall_ratio,
+            "timed_out_lane_ratio": float(np.asarray(totals["timed_out"]).mean()),
             "tenhou_pt_mean": pt_mean,
             "tenhou_pt_ci95": 1.96 * pt_se,
-            "avg_rank": float(eval_ranks_np.mean() + 1.0),
-            "rank_1_rate": float((eval_ranks_np == 0).mean()),
-            "rank_2_rate": float((eval_ranks_np == 1).mean()),
-            "rank_3_rate": float((eval_ranks_np == 2).mean()),
-            "rank_4_rate": float((eval_ranks_np == 3).mean()),
+            "tenhou_pt_se": pt_se,
+            "tenhou_pt_mean_minus_null": pt_mean - pt_null,
+            "normalized_utility_mean": (pt_mean - pt_null) / pt_spread
+            if pt_spread != 0
+            else float("nan"),
+            "tenhou_pt_mean_itt": itt_mean,
+            "tenhou_pt_ci95_itt": 1.96 * itt_se if np.isfinite(itt_se) else float("nan"),
+            "avg_rank": avg_rank,
+            "rank_1_rate": rank_rates[0],
+            "rank_2_rate": rank_rates[1],
+            "rank_3_rate": rank_rates[2],
+            "rank_4_rate": rank_rates[3],
             "hora_rate": total_won / denom_hands,
             "deal_in_rate": total_dealt / denom_hands,
+            "pao_rate": total_pao / denom_hands,
+            "pao_ron_rate": float(np.asarray(totals["pao_ron"]).sum()) / denom_hands,
+            "pao_tsumo_rate": float(np.asarray(totals["pao_tsumo"]).sum()) / denom_hands,
+            "tsumo_loss_rate": float(np.asarray(totals["tsumo_loss"]).sum()) / denom_hands,
+            "draw_loss_rate": float(np.asarray(totals["draw_loss"]).sum()) / denom_hands,
+            "tenpai_rate": float(np.asarray(totals["tenpai"]).sum()) / denom_hands,
+            "special_draw_rate": float(np.asarray(totals["special_draw"]).sum()) / denom_hands,
             "riichi_rate": float(np.asarray(totals["riichi"]).sum()) / denom_hands,
             "meld_rate": float(np.asarray(totals["melded"]).sum()) / denom_hands,
             "avg_win_pts": float(np.asarray(totals["won_pts"]).sum()) / max(total_won, 1.0),
             "avg_deal_in_pts": float(np.asarray(totals["dealt_in_pts"]).sum()) / max(total_dealt, 1.0),
+            "avg_pao_pts": float(np.asarray(totals["pao_pts"]).sum()) / max(total_pao, 1.0),
             "eval_wall_s": round(time.perf_counter() - t0, 2),
+            "wall_ids_all": wall_ids.tolist(),
+            "wall_mean_pts_itt": [round(float(x), 3) for x in itt_wall_mean_pts.tolist()],
+            "wall_ids_completed": completed_wall_ids.tolist(),
+            "wall_mean_pts_completed": [round(float(x), 3) for x in wall_mean_pts.tolist()],
             "wall_mean_pts": [round(float(x), 3) for x in wall_mean_pts.tolist()],
         }
 
@@ -334,8 +412,13 @@ class CompiledDuplicateEvaluator:
         base_policy_params: Any,
         base_belief_params: Any,
         w_rule: Any = None,
+        rule_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Candidate vs 3 copies of a frozen V6 baseline."""
+        """Candidate vs 3 copies of a frozen V6 baseline.
+
+        `rule_name` selects both the actor's normalized utility (if `w_rule` is None) and
+        the raw scoring points; e.g. `rule_name="10d"` scores (90,45,0,-180), null -11.25.
+        """
         return self._evaluate(
             "params",
             cand_policy_params,
@@ -343,6 +426,30 @@ class CompiledDuplicateEvaluator:
             base_policy_params,
             base_belief_params,
             w_rule,
+            rule_name,
+        )
+
+    def evaluate_pair(
+        self,
+        cand_policy_params: Any,
+        cand_belief_params: Any,
+        opp_policy_params: Any,
+        opp_belief_params: Any,
+        w_rule: Any = None,
+        rule_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """PSRO payoff cell `M[i,j]`: candidate i vs 3 copies of opponent j.
+
+        Identical to `evaluate`; the explicit name keeps the league code readable.
+        The 4 seat rotations are already averaged inside the duplicate estimator.
+        """
+        return self.evaluate(
+            cand_policy_params,
+            cand_belief_params,
+            opp_policy_params,
+            opp_belief_params,
+            w_rule,
+            rule_name,
         )
 
     def evaluate_vs_rule(
@@ -350,10 +457,15 @@ class CompiledDuplicateEvaluator:
         cand_policy_params: Any,
         cand_belief_params: Any,
         w_rule: Any = None,
+        rule_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Candidate vs `mahjax.rule_based_player` (and zero-shot rule switching)."""
         return self._evaluate(
-            "rule", cand_policy_params, cand_belief_params, w_rule=w_rule
+            "rule",
+            cand_policy_params,
+            cand_belief_params,
+            w_rule=w_rule,
+            rule_name=rule_name,
         )
 
 

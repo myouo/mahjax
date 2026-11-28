@@ -33,7 +33,9 @@ import jax.numpy as jnp
 
 from mahjax.common.action import Action
 from mahjax.common.constants import RED_FIVE_TILE_TYPES
+from mahjax.mahjong_4p.constants import NUM_PLAYERS
 from mahjong_rl.config import ModelConfig
+from mahjong_rl.models.grp import log_sinkhorn_4x4
 
 NUM_TILES = 34
 NUM_ACTIONS = Action.NUM_ACTION  # 87
@@ -484,6 +486,25 @@ class SovereignPolicyNet(nn.Module):
             target_is_red=target_is_red,
         )  # (B, 87)
 
+        # Public history-state rank/value head (training-only; skipped at deployment).
+        # The policy trunk sees only public observations + public belief/GRP features.
+        # This head is a deployable public value *target* trained on terminal/return
+        # targets. Note: any action-independent baseline, including a privileged one,
+        # is unbiased for the policy gradient; the old V6 bias came from using a
+        # frozen-GRP model residual as the advantage, not from privileged information.
+        rank_probs_ego = None
+        rank_logits_ego = None
+        v_me = None
+        if return_aux:
+            h_v = nn.gelu(
+                nn.Dense(self.config.value_hidden_dim, name="rank_value_hidden")(g)
+            )
+            rank_logits_ego = nn.Dense(
+                NUM_PLAYERS * NUM_PLAYERS, name="rank_head"
+            )(h_v).reshape((planes.shape[0], NUM_PLAYERS, NUM_PLAYERS))
+            rank_probs_ego = log_sinkhorn_4x4(rank_logits_ego, num_iters=20)
+            v_me = jnp.sum(rank_probs_ego[:, 0, :] * w_ego, axis=-1)
+
         # Mutually Disjoint Bounded Strictly-Positive Physics Residual Gates
         raw_beta_risk = self.param("raw_beta_risk", nn.initializers.constant(-1.5), ())
         raw_beta_offense = self.param("raw_beta_offense", nn.initializers.constant(-1.5), ())
@@ -520,6 +541,42 @@ class SovereignPolicyNet(nn.Module):
                 "beta_risk": beta_risk,
                 "beta_offense": beta_offense,
                 "raw_logits": raw_logits[0] if squeezed else raw_logits,
+                "g": g[0] if squeezed else g,
+                "rank_probs_ego": rank_probs_ego[0] if squeezed else rank_probs_ego,
+                "rank_logits_ego": rank_logits_ego[0] if squeezed else rank_logits_ego,
+                "v_me": v_me[0] if squeezed else v_me,
             }
             return final_logits, aux
         return final_logits
+
+
+def apply_rank_head(
+    target_head_params: dict,
+    g: jnp.ndarray,
+    w_ego: jnp.ndarray | None = None,
+) -> jnp.ndarray:
+    """Apply a Polyak target copy of the public rank head to a global readout `g`.
+
+    `target_head_params` is the `{"rank_value_hidden", "rank_head"}` subtree of the
+    policy parameters. `g` is `(..., global_hidden_dim)`. Returns the ego-frame
+    `(..., 4, 4)` Birkhoff rank distribution; if `w_ego` is given, also returns the
+    scalar `v_me = P[..., 0, :] · w_ego` for the acting player.
+    """
+    head = target_head_params
+    h = jax.nn.gelu(
+        jnp.dot(g, head["rank_value_hidden"]["kernel"]) + head["rank_value_hidden"]["bias"]
+    )
+    logits = jnp.dot(h, head["rank_head"]["kernel"]) + head["rank_head"]["bias"]
+    probs = log_sinkhorn_4x4(logits.reshape(g.shape[:-1] + (NUM_PLAYERS, NUM_PLAYERS)), num_iters=20)
+    if w_ego is None:
+        return probs
+    return probs, jnp.sum(probs[..., 0, :] * w_ego, axis=-1)
+
+
+def extract_rank_head(params: dict) -> dict:
+    """Extract the public rank head subtree from a Flax policy parameter tree."""
+    leaves = params["params"] if "params" in params else params
+    return {
+        "rank_value_hidden": leaves["rank_value_hidden"],
+        "rank_head": leaves["rank_head"],
+    }

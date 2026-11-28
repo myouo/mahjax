@@ -26,7 +26,9 @@ from jax import lax
 import mahjax
 from mahjax.common.action import Action
 from mahjong_rl.algo.sovereign_v6 import shard_for_pmap
+from mahjong_rl.algo.utility import resolve_rule
 from mahjong_rl.config import EvalConfig
+from mahjong_rl.eval.events import classify_hand_end
 
 
 def _expand_wall_batch(x: jnp.ndarray, num_players: int) -> jnp.ndarray:
@@ -74,11 +76,20 @@ def _play_duplicate_chunk_core(
     totals = {
         "hands": jnp.zeros((lanes,), dtype=jnp.int32),
         "won": jnp.zeros((lanes,), dtype=jnp.int32),
+        "tsumo_won": jnp.zeros((lanes,), dtype=jnp.int32),
+        "ron_won": jnp.zeros((lanes,), dtype=jnp.int32),
         "dealt_in": jnp.zeros((lanes,), dtype=jnp.int32),
+        "pao_ron": jnp.zeros((lanes,), dtype=jnp.int32),
+        "pao_tsumo": jnp.zeros((lanes,), dtype=jnp.int32),
+        "tsumo_loss": jnp.zeros((lanes,), dtype=jnp.int32),
+        "draw_loss": jnp.zeros((lanes,), dtype=jnp.int32),
+        "tenpai": jnp.zeros((lanes,), dtype=jnp.int32),
+        "special_draw": jnp.zeros((lanes,), dtype=jnp.int32),
         "riichi": jnp.zeros((lanes,), dtype=jnp.int32),
         "melded": jnp.zeros((lanes,), dtype=jnp.int32),
         "won_pts": jnp.zeros((lanes,), dtype=jnp.float32),
         "dealt_in_pts": jnp.zeros((lanes,), dtype=jnp.float32),
+        "pao_pts": jnp.zeros((lanes,), dtype=jnp.float32),
     }
 
     def cond(carry):
@@ -116,40 +127,58 @@ def _play_duplicate_chunk_core(
             raw_next,
         )
 
-        # Rising edge of terminated_round captures EVERY hand in confirm mode.
-        hand_ended = (
-            ~done
-            & next_states.round_state.terminated_round
-            & ~states.round_state.terminated_round
+        # Action/event-type classification. The old `(rewards < 0).sum == 1`
+        # heuristic misses pao ron, counts pao tsumo as a deal-in, and misses
+        # special abortive draws (KYUUSHU) that never set `terminated_round`.
+        events = classify_hand_end(
+            action=action,
+            rewards=next_states.rewards.astype(jnp.float32),
+            prev_terminated_round=states.round_state.terminated_round,
+            next_terminated_round=next_states.round_state.terminated_round,
+            next_has_won=next_states.players.has_won,
+            next_last_player=next_states.round_state.last_player,
+            prev_round=states.round_state.round,
+            next_round=next_states.round_state.round,
+            prev_honba=states.round_state.honba,
+            next_honba=next_states.round_state.honba,
+            done=done,
+            agent_seats=agent_seats,
         )
         p = next_states.players
-        won = p.has_won
         riichi = p.riichi
         melded = ~p.is_hand_concealed
         rewards = next_states.rewards.astype(jnp.float32)
-        is_hora = won.any(axis=-1)  # (L,)
-        is_ron = is_hora & ((rewards < 0.0).sum(axis=-1) == 1)  # (L,)
-        dealt_in_mask = is_ron[:, None] & (rewards < 0.0)  # (L, 4)
-
         seat_idx = jnp.arange(lanes, dtype=jnp.int32)
-        cand_won = hand_ended & won[seat_idx, agent_seats]
-        cand_dealt_in = hand_ended & dealt_in_mask[seat_idx, agent_seats]
-        cand_riichi = hand_ended & riichi[seat_idx, agent_seats]
-        cand_melded = hand_ended & melded[seat_idx, agent_seats]
         cand_rewards = rewards[seat_idx, agent_seats]
+        cand_win = events.cand_win
+        cand_tsumo_won = cand_win & events.tsumo
+        cand_ron_won = cand_win & events.ron
+        cand_riichi = events.round_ended & riichi[seat_idx, agent_seats]
+        cand_melded = events.round_ended & melded[seat_idx, agent_seats]
+        cand_pao = events.cand_pao_ron | events.cand_pao_tsumo
 
         totals = {
-            "hands": totals["hands"] + hand_ended.astype(jnp.int32),
-            "won": totals["won"] + cand_won.astype(jnp.int32),
-            "dealt_in": totals["dealt_in"] + cand_dealt_in.astype(jnp.int32),
+            "hands": totals["hands"] + events.round_ended.astype(jnp.int32),
+            "won": totals["won"] + cand_win.astype(jnp.int32),
+            "tsumo_won": totals["tsumo_won"] + cand_tsumo_won.astype(jnp.int32),
+            "ron_won": totals["ron_won"] + cand_ron_won.astype(jnp.int32),
+            "dealt_in": totals["dealt_in"] + events.cand_ron_dealt_in.astype(jnp.int32),
+            "pao_ron": totals["pao_ron"] + events.cand_pao_ron.astype(jnp.int32),
+            "pao_tsumo": totals["pao_tsumo"] + events.cand_pao_tsumo.astype(jnp.int32),
+            "tsumo_loss": totals["tsumo_loss"] + events.cand_tsumo_loss.astype(jnp.int32),
+            "draw_loss": totals["draw_loss"] + events.cand_draw_loss.astype(jnp.int32),
+            "tenpai": totals["tenpai"] + events.cand_tenpai.astype(jnp.int32),
+            "special_draw": totals["special_draw"] + events.special_draw.astype(jnp.int32),
             "riichi": totals["riichi"] + cand_riichi.astype(jnp.int32),
             "melded": totals["melded"] + cand_melded.astype(jnp.int32),
-            "won_pts": totals["won_pts"] + jnp.where(cand_won, cand_rewards, 0.0),
-            "dealt_in_pts": totals["dealt_in_pts"] + jnp.where(cand_dealt_in, -cand_rewards, 0.0),
+            "won_pts": totals["won_pts"] + jnp.where(cand_win, cand_rewards, 0.0),
+            "dealt_in_pts": totals["dealt_in_pts"]
+            + jnp.where(events.cand_ron_dealt_in, -cand_rewards, 0.0),
+            "pao_pts": totals["pao_pts"] + jnp.where(cand_pao, -cand_rewards, 0.0),
         }
         return next_states, rngs, step_idx + jnp.int32(1), totals
 
-    states, _, _, totals = lax.while_loop(
+    states, _, final_step, totals = lax.while_loop(
         cond, body, (states, rngs, jnp.int32(0), totals)
     )
 
@@ -164,6 +193,12 @@ def _play_duplicate_chunk_core(
     rank_idx = ahead.sum(axis=1).astype(jnp.int32)  # 0=1st .. 3=4th
     pt = rank_pts_arr[rank_idx]
     finished = (states.terminated | states.truncated).astype(jnp.int32)
+    # `truncated` is never set by the env; a lane stopped by the hard cap is a timeout.
+    # Keep it separate so the caller can report ITT vs completed-wall estimands.
+    timed_out = (
+        (~(states.terminated | states.truncated)) & (final_step >= jnp.int32(int(max_steps)))
+    ).astype(jnp.int32)
+    totals["timed_out"] = timed_out
 
     shape = (num_walls, num_players)
     totals = {k: v.reshape(shape) for k, v in totals.items()}
@@ -240,8 +275,12 @@ def evaluate_duplicate_1v3(
         round_end="confirm",
     )
     num_players = env.num_players
+    rule_spec = resolve_rule(cfg.rule_name)
+    raw_rank_points = rule_spec.raw if cfg.rank_points is None else cfg.rank_points
     # Use host NumPy constant so `jax.pmap` can replicate cleanly across all GPUs!
-    rank_pts_arr = np.asarray(cfg.rank_points, dtype=np.float32)
+    rank_pts_arr = np.asarray(raw_rank_points, dtype=np.float32)
+    pt_null = float(np.mean(rank_pts_arr))
+    pt_spread = float(rank_pts_arr[0] - rank_pts_arr[3])
 
     def run_chunk(init_keys, step_seeds):
         return play_duplicate_chunk(
@@ -267,6 +306,7 @@ def evaluate_duplicate_1v3(
     per_dev_w = max(1, min(int(chunk_walls), int(cfg.num_walls)))
     step_w = per_dev_w * n_devices if run_pmap is not None else per_dev_w
     totals_list, ranks_list, pts_list, fin_list = [], [], [], []
+    ids_list = []
     for start in range(0, cfg.num_walls, step_w):
         end = min(start + step_w, cfg.num_walls)
         cnt = end - start
@@ -299,47 +339,98 @@ def evaluate_duplicate_1v3(
         ranks_list.append(r_c)
         pts_list.append(p_c)
         fin_list.append(f_c)
+        ids_list.append(np.arange(start, end, dtype=np.int64))
 
     totals = {k: np.concatenate([np.asarray(t[k]) for t in totals_list], axis=0) for k in totals_list[0]}
     rank_idxs_np = np.concatenate(ranks_list, axis=0)
     pts_np = np.concatenate(pts_list, axis=0)
     finished_np = np.concatenate(fin_list, axis=0)
+    wall_ids = np.concatenate(ids_list, axis=0) if ids_list else np.zeros((0,), dtype=np.int64)
 
     # Paired duplicate statistics: average across the 4 seat rotations per wall first!
-    # Filter to fully-finished walls when at least 1 wall finished all 4 seats so timed-out
-    # multi-renchan / sudden-death walls never pollute placement or Tenhou pt averages.
+    # Never silently fall back to unfinished walls. Report both the completed-wall and
+    # intention-to-treat (truncation-as-terminal) estimands; the caller chooses.
     wall_done = finished_np.all(axis=1)
     finished_wall_ratio = float(wall_done.mean())
-    eval_mask = wall_done if bool(wall_done.any()) else np.ones((cfg.num_walls,), dtype=bool)
-    wall_mean_pts = pts_np[eval_mask].mean(axis=1)  # (n_eval_walls,)
-    pt_mean = float(wall_mean_pts.mean())
-    n_eval_w = int(wall_mean_pts.shape[0])
-    pt_se = float(wall_mean_pts.std(ddof=1) / np.sqrt(max(n_eval_w, 1))) if n_eval_w > 1 else 0.0
-    pt_ci95 = 1.96 * pt_se
-    eval_ranks_np = rank_idxs_np[eval_mask]
+    valid = bool(wall_done.any())
+    itt_wall_mean_pts = pts_np.mean(axis=1)  # (W,)
+    if valid:
+        wall_mean_pts = pts_np[wall_done].mean(axis=1)
+        completed_wall_ids = wall_ids[wall_done]
+        n_eval_w = int(wall_mean_pts.shape[0])
+        pt_mean = float(wall_mean_pts.mean())
+        pt_se = (
+            float(wall_mean_pts.std(ddof=1) / np.sqrt(n_eval_w)) if n_eval_w > 1 else 0.0
+        )
+        pt_ci95 = 1.96 * pt_se
+        eval_ranks_np = rank_idxs_np[wall_done]
+        avg_rank = float(eval_ranks_np.mean() + 1.0)
+        rank_rates = [float((eval_ranks_np == r).mean()) for r in range(4)]
+    else:
+        wall_mean_pts = np.zeros((0,), dtype=np.float64)
+        completed_wall_ids = np.zeros((0,), dtype=np.int64)
+        n_eval_w = 0
+        pt_mean = float("nan")
+        pt_se = float("nan")
+        pt_ci95 = float("nan")
+        avg_rank = float("nan")
+        rank_rates = [float("nan")] * 4
+
+    itt_mean = float(itt_wall_mean_pts.mean()) if itt_wall_mean_pts.size else float("nan")
+    itt_se = (
+        float(itt_wall_mean_pts.std(ddof=1) / np.sqrt(itt_wall_mean_pts.size))
+        if itt_wall_mean_pts.size > 1
+        else float("nan")
+    )
 
     total_games = int(rank_idxs_np.size)
+    used_games = int(wall_done.sum() * num_players)
     total_hands = float(np.asarray(totals["hands"]).sum())
     denom_hands = max(total_hands, 1.0)
     total_won = float(np.asarray(totals["won"]).sum())
     total_dealt = float(np.asarray(totals["dealt_in"]).sum())
+    total_pao = float(np.asarray(totals["pao_ron"]).sum() + np.asarray(totals["pao_tsumo"]).sum())
 
     return {
+        "valid": valid,
+        "rule_name": rule_spec.name,
+        "rule_raw": tuple(float(x) for x in rank_pts_arr.tolist()),
+        "pt_null": pt_null,
+        "pt_spread": pt_spread,
         "total_games": float(total_games),
+        "used_games": float(used_games),
         "total_hands": total_hands,
         "finished_game_ratio": float(finished_np.mean()),
         "finished_wall_ratio": finished_wall_ratio,
+        "timed_out_lane_ratio": float(np.asarray(totals["timed_out"]).mean()),
         "tenhou_pt_mean": pt_mean,
         "tenhou_pt_ci95": pt_ci95,
-        "avg_rank": float(eval_ranks_np.mean() + 1.0),
-        "rank_1_rate": float((eval_ranks_np == 0).mean()),
-        "rank_2_rate": float((eval_ranks_np == 1).mean()),
-        "rank_3_rate": float((eval_ranks_np == 2).mean()),
-        "rank_4_rate": float((eval_ranks_np == 3).mean()),
+        "tenhou_pt_se": pt_se,
+        "tenhou_pt_mean_minus_null": pt_mean - pt_null,
+        "normalized_utility_mean": (pt_mean - pt_null) / pt_spread if pt_spread != 0 else float("nan"),
+        "tenhou_pt_mean_itt": itt_mean,
+        "tenhou_pt_ci95_itt": 1.96 * itt_se if np.isfinite(itt_se) else float("nan"),
+        "avg_rank": avg_rank,
+        "rank_1_rate": rank_rates[0],
+        "rank_2_rate": rank_rates[1],
+        "rank_3_rate": rank_rates[2],
+        "rank_4_rate": rank_rates[3],
         "hora_rate": total_won / denom_hands,
         "deal_in_rate": total_dealt / denom_hands,
+        "pao_rate": total_pao / denom_hands,
+        "pao_ron_rate": float(np.asarray(totals["pao_ron"]).sum()) / denom_hands,
+        "pao_tsumo_rate": float(np.asarray(totals["pao_tsumo"]).sum()) / denom_hands,
+        "tsumo_loss_rate": float(np.asarray(totals["tsumo_loss"]).sum()) / denom_hands,
+        "draw_loss_rate": float(np.asarray(totals["draw_loss"]).sum()) / denom_hands,
+        "tenpai_rate": float(np.asarray(totals["tenpai"]).sum()) / denom_hands,
+        "special_draw_rate": float(np.asarray(totals["special_draw"]).sum()) / denom_hands,
         "riichi_rate": float(np.asarray(totals["riichi"]).sum()) / denom_hands,
         "meld_rate": float(np.asarray(totals["melded"]).sum()) / denom_hands,
         "avg_win_pts": float(np.asarray(totals["won_pts"]).sum()) / max(total_won, 1.0),
         "avg_deal_in_pts": float(np.asarray(totals["dealt_in_pts"]).sum()) / max(total_dealt, 1.0),
+        "avg_pao_pts": float(np.asarray(totals["pao_pts"]).sum()) / max(total_pao, 1.0),
+        "wall_ids_all": wall_ids.tolist(),
+        "wall_mean_pts_itt": itt_wall_mean_pts.tolist(),
+        "wall_ids_completed": completed_wall_ids.tolist(),
+        "wall_mean_pts_completed": wall_mean_pts.tolist(),
     }

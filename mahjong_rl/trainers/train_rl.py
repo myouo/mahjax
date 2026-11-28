@@ -1749,8 +1749,8 @@ def train_rl_v6(  # noqa: C901
                         mb,
                         shield_lam,
                         ron_overflow_flag,
-                        alpha_val,
-                        entropy_val,
+                        _rep(jnp.asarray(alpha_val, dtype=jnp.float32)),
+                        _rep(jnp.asarray(entropy_val, dtype=jnp.float32)),
                     )
                     m_single = _unrep(m_dict)
                     if float(m_single["finite_grads"]) < 0.5:

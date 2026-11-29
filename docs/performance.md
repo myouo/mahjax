@@ -685,7 +685,9 @@ per-lane **25.46 ms/step** → 批量 gated **3.06 ms/step**（`select` 3.47 ms/
 - **删除旧 GPU `num_envs` batch sweep 单元**；第 2 节改为按芯片固定 `_PER_DEV_*`
   并保留 per-device batch / rollout env 告警与 0/1 号芯片牌山一致性检查。
 - **第 1 节**：本地工作树检测、浅克隆 `FETCH_HEAD` checkout、TPU/GPU/CPU 分支、
-  jax 不升级保护、`flax/optax --no-deps`、V7 API guard。
+  jax 不升级保护、`flax/optax --no-deps`、V7 API guard。Colab 预装的
+  flax 0.11.x 会就地升级到 0.12.12（未 import 时不需要重启），避免首次运行
+  被版本检查直接打断。
 - **第 2 节**：新增 fail-fast 校验（设备整除、minibatch 上限、warmup < updates、
   checkpoint 边界整除）、TPU preflight、HF checkpoint 自动拉取。
 - **Phase 0**：GRP/Belief/BC 的复用路径统一；BC 增加 `REQUIRE_VALUE_GATE`

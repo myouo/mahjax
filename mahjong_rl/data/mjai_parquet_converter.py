@@ -144,6 +144,7 @@ class ParsedRound:
     honba: int
     kyotaku: int
     dealer: int                      # 0..3
+    init_wind: np.ndarray            # (4,) int8: (seat - game's first dealer) % 4
     scores: np.ndarray               # (4,) int32 (100-pt units)
     ev_actors: np.ndarray            # (L,) int8
     ev_actions: np.ndarray           # (L,) int32
@@ -151,7 +152,9 @@ class ParsedRound:
     final_rank_matrix_4x4: np.ndarray  # (4, 4) float32
 
 
-def _compute_final_scores_from_kyokus(kyoku_slices: List[List[dict]]) -> np.ndarray:
+def _compute_final_scores_from_kyokus(
+    kyoku_slices: List[List[dict]], init_wind: np.ndarray | None = None
+) -> np.ndarray:
     """Compute exact end-of-hanchan scores (in 100-pt units) from the last kyoku."""
     last = kyoku_slices[-1]
     sk = last[0]
@@ -176,7 +179,12 @@ def _compute_final_scores_from_kyokus(kyoku_slices: List[List[dict]]) -> np.ndar
                 scores += np.array(deltas, dtype=np.int64)
 
     if (not won_any) and kyotaku > 0:
-        order = np.lexsort((np.arange(4), -scores))
+        # The riichi sticks go to the top score; equal scores are broken by the
+        # starting seat wind, exactly like the final-rank tie-break.
+        if init_wind is None:
+            first_dealer = int(kyoku_slices[0][0].get("oya", 0)) % 4
+            init_wind = ((np.arange(4, dtype=np.int32) - first_dealer) % 4).astype(np.int32)
+        order = np.lexsort((np.asarray(init_wind, dtype=np.int32), -scores))
         scores[int(order[0])] += kyotaku * 1000
 
     return (scores // 100).astype(np.int32)
@@ -185,6 +193,7 @@ def _compute_final_scores_from_kyokus(kyoku_slices: List[List[dict]]) -> np.ndar
 def _reconstruct_deck_and_actions(
     kyoku_evs: List[dict],
     final_rank_mat: np.ndarray,
+    init_wind: np.ndarray,
     max_events: int = 112,
 ) -> Optional[ParsedRound]:
     """Reconstruct exact 136-tile MahJax `deck` and ordered `(actor, action)` sequence for one kyoku."""
@@ -307,6 +316,7 @@ def _reconstruct_deck_and_actions(
         honba=honba,
         kyotaku=kyotaku,
         dealer=dealer,
+        init_wind=init_wind,
         scores=scores_100,
         ev_actors=ev_actors,
         ev_actions=ev_actions,
@@ -339,17 +349,26 @@ def parse_mjai_game_to_rounds(
     if not kyoku_slices:
         return []
 
-    final_scores = _compute_final_scores_from_kyokus(kyoku_slices)
-    init_wind = np.arange(4, dtype=np.int32)
+    # Tenhou breaks a final-score tie by the seat wind the player started the
+    # game with, which is ``(seat - first_dealer) % 4`` -- NOT ``0,1,2,3``. The
+    # hardcoded arange labeled 75% of games with the wrong rank order on a tie
+    # (BC rank head / GRP distill targets) and made offline table features
+    # disagree with the online env.
+    first_dealer = int(kyoku_slices[0][0].get("oya", 0)) % 4
+    init_wind = ((np.arange(4, dtype=np.int32) - first_dealer) % 4).astype(np.int8)
+    final_scores = _compute_final_scores_from_kyokus(kyoku_slices, init_wind)
+    iw_i32 = init_wind.astype(np.int32)
     ahead = (final_scores[None, :] > final_scores[:, None]) | (
-        (final_scores[None, :] == final_scores[:, None]) & (init_wind[None, :] < init_wind[:, None])
+        (final_scores[None, :] == final_scores[:, None]) & (iw_i32[None, :] < iw_i32[:, None])
     )
     ranks = ahead.sum(axis=1)
     rank_mat = np.eye(4, dtype=np.float32)[ranks]
 
     parsed: List[ParsedRound] = []
     for ks in kyoku_slices:
-        pr = _reconstruct_deck_and_actions(ks, rank_mat, max_events=max_events_per_round)
+        pr = _reconstruct_deck_and_actions(
+            ks, rank_mat, init_wind, max_events=max_events_per_round
+        )
         if pr is not None:
             parsed.append(pr)
     return parsed
@@ -361,6 +380,7 @@ def _init_round_state_from_deck(
     honba: jnp.ndarray,
     kyotaku: jnp.ndarray,
     dealer: jnp.ndarray,
+    init_wind: jnp.ndarray,
     scores: jnp.ndarray,
     round_limit: int = 7,
 ) -> State:
@@ -372,9 +392,11 @@ def _init_round_state_from_deck(
         seat_wind=_calc_wind(dealer, NUM_PLAYERS),
         round=round_num.astype(jnp.int8),
         round_limit=jnp.int8(round_limit),
-        init_wind=jnp.array([0, 1, 2, 3], dtype=jnp.int8),
+        init_wind=init_wind.astype(jnp.int8),
         order_points=jnp.zeros((NUM_PLAYERS,), dtype=jnp.int32),
-        honba=honba.astype(jnp.int8),
+        # ``honba`` stays int32: it is carried across kyoku and never fits the
+        # int8 cache; the old cast silently wrapped past 127.
+        honba=honba.astype(jnp.int32),
         kyotaku=kyotaku.astype(jnp.int8),
         score=scores.astype(jnp.int32),
     )
@@ -411,13 +433,14 @@ def build_gpu_batch_replayer(
         honba: jnp.ndarray,
         kyotaku: jnp.ndarray,
         dealer: jnp.ndarray,
+        init_wind: jnp.ndarray,
         scores: jnp.ndarray,
         ev_actors: jnp.ndarray,
         ev_actions: jnp.ndarray,
         n_events: jnp.ndarray,
     ):
         st0 = _init_round_state_from_deck(
-            deck, round_num, honba, kyotaku, dealer, scores, round_limit=round_limit
+            deck, round_num, honba, kyotaku, dealer, init_wind, scores, round_limit=round_limit
         )
         max_ev = ev_actions.shape[0]
 
@@ -527,10 +550,28 @@ def build_gpu_batch_replayer(
         return seq, round_clean
 
     def replay_batch_single_device(
-        decks, round_nums, honbas, kyotakus, dealers, scores, ev_actors, ev_actions, n_events
+        decks,
+        round_nums,
+        honbas,
+        kyotakus,
+        dealers,
+        init_winds,
+        scores,
+        ev_actors,
+        ev_actions,
+        n_events,
     ):
         seq, round_clean = jax.vmap(replay_one_round)(
-            decks, round_nums, honbas, kyotakus, dealers, scores, ev_actors, ev_actions, n_events
+            decks,
+            round_nums,
+            honbas,
+            kyotakus,
+            dealers,
+            init_winds,
+            scores,
+            ev_actors,
+            ev_actions,
+            n_events,
         )
         step_ok, obs, ora, grp_f, tbl, rsnap, actions, masks, cps = seq
         valid_mask = step_ok & round_clean[:, None]  # (B, T)
@@ -1084,15 +1125,27 @@ def convert_mjai_parquets_to_v6_shards(
 
         decks_np = np.stack([r.deck for r in padded], axis=0)
         r_nums_np = np.asarray([r.round_num for r in padded], dtype=np.int8)
-        honbas_np = np.asarray([r.honba for r in padded], dtype=np.int8)
+        honbas_np = np.asarray([r.honba for r in padded], dtype=np.int32)
         kyotakus_np = np.asarray([r.kyotaku for r in padded], dtype=np.int8)
         dealers_np = np.asarray([r.dealer for r in padded], dtype=np.int8)
+        init_winds_np = np.stack([r.init_wind for r in padded], axis=0)
         scores_np = np.stack([r.scores for r in padded], axis=0)
         ev_actr_np = np.stack([r.ev_actors for r in padded], axis=0)
         ev_actn_np = np.stack([r.ev_actions for r in padded], axis=0)
         n_evs_np = np.asarray([r.n_events for r in padded], dtype=np.int32)
 
-        inputs = (decks_np, r_nums_np, honbas_np, kyotakus_np, dealers_np, scores_np, ev_actr_np, ev_actn_np, n_evs_np)
+        inputs = (
+            decks_np,
+            r_nums_np,
+            honbas_np,
+            kyotakus_np,
+            dealers_np,
+            init_winds_np,
+            scores_np,
+            ev_actr_np,
+            ev_actn_np,
+            n_evs_np,
+        )
         if use_pmap:
             inputs = tuple(
                 shard_for_pmap(arr.reshape((n_devices, per_dev_batch) + arr.shape[1:]), n_devices)

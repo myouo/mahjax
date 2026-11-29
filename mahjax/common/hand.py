@@ -241,9 +241,13 @@ class Hand:
 
     @staticmethod
     def can_riichi(hand: Array):
-        if hand.shape[0] == Tile.NUM_TILE_TYPE_WITH_RED:
-            return jax.vmap(lambda i: (hand[i] != 0) & Hand.is_tenpai(Hand.sub(hand, i)))(jnp.arange(Tile.NUM_TILE_TYPE_WITH_RED)).any()
-        return jax.vmap(lambda i: (hand[i] != 0) & Hand.is_tenpai(Hand.sub(hand, i)))(jnp.arange(Tile.NUM_TILE_TYPE)).any()
+        # A riichi discard must be a tile the hand holds, and a 13/14-tile hand
+        # holds at most 14 distinct tile ids. Evaluating the other 20 of the 34
+        # slots is pure waste (each ``is_tenpai`` is another 34-way ``can_ron``
+        # scan); an argsort of 34 counts is far cheaper. Exact: every nonzero
+        # count is in the top 14, and the mask below still guards each lane.
+        idx = jnp.argsort(-hand, stable=True)[:14]
+        return jax.vmap(lambda i: (hand[i] != 0) & Hand.is_tenpai(Hand.sub(hand, i)))(idx).any()
 
     @staticmethod
     def can_kyuushu(hand: Array) -> Array:

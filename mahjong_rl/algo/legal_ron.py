@@ -600,18 +600,6 @@ def compute_analytical_trinity(
     ron_feats, ron_ranks, ron_terms = jax.vmap(
         lambda o_abs, bins: jax.vmap(lambda pt: _single_ron_targets(o_abs, pt))(bins)
     )(others, opp_score_grid)  # (3, 3, 29), (3, 3, 4, 4), (3, 3)
-    # ONE batched GRP query for all 3 opponents x 3 score bins (was 9 separate forwards!)
-    u_post_grid = _batched_grp_utility(grp_fn, ron_feats, ron_ranks, ron_terms, c_p, w_me).reshape((3, 3))
-    delta_u_grid = u_post_grid - u_curr  # (3, 3) — SIGNED (positive for Sashikomi, negative for deal-in!)
-
-    # Unconditional expected shift GIVEN opponent o Rons tile a (3, 34)
-    exp_du_given_ron = jnp.einsum("okb,ob->ok", p_score_bins, delta_u_grid)  # (3, 34)
-    # Aka-Dora shifted conditional shift for red-5 discards
-    p_bins_aka = jnp.einsum("okb,bc->okc", p_score_bins, T_AKA_SHIFT)        # (3, 34, 3)
-    exp_du_given_ron_aka = jnp.einsum("okb,ob->ok", p_bins_aka, delta_u_grid)  # (3, 34)
-
-    delta_u_ron_3opp = p_deal_3opp * exp_du_given_ron  # (3, 34)
-    delta_u_1st = jnp.sum(delta_u_ron_3opp, axis=0)    # (34,)
 
     # 2nd-order Double-Ron nonlinear cliff correction across the 3 opponent pairs (0,1), (0,2), (1,2)
     # Uses exact conditional expectation `U(double) - U(single_i) - U(single_j) + U_curr`!
@@ -631,33 +619,6 @@ def compute_analytical_trinity(
         return feat, rank_mat, is_term
 
     dr_feats, dr_ranks, dr_terms = jax.vmap(_double_ron_targets)(pair_i, pair_j)  # (3, ...)
-    u_dr = _batched_grp_utility(grp_fn, dr_feats, dr_ranks, dr_terms, c_p, w_me)  # (3,)
-
-    delta_u_2nd = jnp.zeros((NUM_TILES,), dtype=jnp.float32)
-    for k, (i, j) in enumerate(((0, 1), (0, 2), (1, 2))):
-        # Excess non-additive cliff: U(S - Si - Sj) - U(S - Si) - U(S - Sj) + U(S)
-        super_cliff = u_dr[k] - u_post_grid[i, 1] - u_post_grid[j, 1] + u_curr
-        p_joint = p_deal_3opp[i] * p_deal_3opp[j]  # (34,)
-        delta_u_2nd = delta_u_2nd + p_joint * super_cliff
-
-    delta_u_normal_34 = delta_u_1st + delta_u_2nd  # (34,)
-    delta_u_aka_34 = jnp.sum(p_deal_3opp * exp_du_given_ron_aka, axis=0) + delta_u_2nd  # (34,)
-
-    # Map cleanly onto the 87-action space (ONLY discard actions 0..36 & 71!)
-    aka_idx = jnp.asarray(RED_FIVE_TILE_TYPES, dtype=jnp.int32)  # [4, 13, 22]
-    safe_ld = jnp.clip(last_draw_type.astype(jnp.int32), 0, NUM_TILES - 1)
-    has_draw = last_draw_type >= 0
-    tsumo_du = jnp.where(
-        has_draw,
-        jnp.where(is_last_draw_red, delta_u_aka_34[safe_ld], delta_u_normal_34[safe_ld]),
-        0.0,
-    )
-    delta_u_ron_87 = (
-        jnp.zeros((Action.NUM_ACTION,), dtype=jnp.float32)
-        .at[0:NUM_TILES].set(delta_u_normal_34)
-        .at[34:37].set(delta_u_aka_34[aka_idx])
-        .at[Action.TSUMOGIRI].set(tsumo_du)
-    )
 
     # =========================================================================
     # 2. OFFENSE: Delta_U_agari (3-tier win utility jump [small, mangan, haneman])
@@ -690,7 +651,6 @@ def compute_analytical_trinity(
         return gf, rank_mat, is_term
 
     sw_feats, sw_ranks, sw_terms = jax.vmap(_self_win_targets)(self_win_bins)  # (3, ...)
-    delta_u_agari_3 = _batched_grp_utility(grp_fn, sw_feats, sw_ranks, sw_terms, c_p, w_me) - u_curr  # (3,)
 
     # =========================================================================
     # 3. ENDGAME: Delta_U_ryuukyoku (Keishiki Tenpai swing when wall_rem <= 12)
@@ -727,13 +687,74 @@ def compute_analytical_trinity(
         jnp.where(_TENPAI_CONFIGS > 0.5, p_t[None, :], 1.0 - p_t[None, :]),
         axis=-1,
     )  # (8,)
-    # One batched GRP query for all 8 tenpai configs x {self tenpai, self noten} (was 16 forwards!)
     draw_feats, draw_ranks, draw_terms = jax.vmap(
         lambda cfg: jax.vmap(lambda st: _draw_targets(cfg, st))(
             jnp.asarray((1.0, 0.0), dtype=jnp.float32)
         )
     )(_TENPAI_CONFIGS)  # (8, 2, ...)
-    u_draw = _batched_grp_utility(grp_fn, draw_feats, draw_ranks, draw_terms, c_p, w_me)  # (8, 2)
+
+    # ONE batched GRP query for every hypothetical table: 9 ron + 3 double-ron
+    # + 3 self-win + 16 exhaustive-draw = 31 tables. Four separate vmapped
+    # forwards launched four small GRP/Sinkhorn kernels per policy step.
+    all_feats = jnp.concatenate(
+        [
+            ron_feats.reshape((-1, ron_feats.shape[-1])),
+            dr_feats.reshape((-1, dr_feats.shape[-1])),
+            sw_feats.reshape((-1, sw_feats.shape[-1])),
+            draw_feats.reshape((-1, draw_feats.shape[-1])),
+        ],
+        axis=0,
+    )
+    all_ranks = jnp.concatenate(
+        [ron_ranks.reshape((-1, 4, 4)), dr_ranks, sw_ranks, draw_ranks.reshape((-1, 4, 4))],
+        axis=0,
+    )
+    all_terms = jnp.concatenate(
+        [ron_terms.reshape((-1,)), dr_terms, sw_terms, draw_terms.reshape((-1,))], axis=0
+    )
+    u_all = _batched_grp_utility(grp_fn, all_feats, all_ranks, all_terms, c_p, w_me)
+    u_post_grid = u_all[:9].reshape((3, 3))
+    u_dr = u_all[9:12]
+    delta_u_agari_3 = u_all[12:15] - u_curr  # (3,)
+    u_draw = u_all[15:31].reshape((8, 2))
+
+    delta_u_grid = u_post_grid - u_curr  # (3, 3) — SIGNED (positive for Sashikomi, negative for deal-in!)
+
+    # Unconditional expected shift GIVEN opponent o Rons tile a (3, 34)
+    exp_du_given_ron = jnp.einsum("okb,ob->ok", p_score_bins, delta_u_grid)  # (3, 34)
+    # Aka-Dora shifted conditional shift for red-5 discards
+    p_bins_aka = jnp.einsum("okb,bc->okc", p_score_bins, T_AKA_SHIFT)        # (3, 34, 3)
+    exp_du_given_ron_aka = jnp.einsum("okb,ob->ok", p_bins_aka, delta_u_grid)  # (3, 34)
+
+    delta_u_ron_3opp = p_deal_3opp * exp_du_given_ron  # (3, 34)
+    delta_u_1st = jnp.sum(delta_u_ron_3opp, axis=0)    # (34,)
+
+    delta_u_2nd = jnp.zeros((NUM_TILES,), dtype=jnp.float32)
+    for k, (i, j) in enumerate(((0, 1), (0, 2), (1, 2))):
+        # Excess non-additive cliff: U(S - Si - Sj) - U(S - Si) - U(S - Sj) + U(S)
+        super_cliff = u_dr[k] - u_post_grid[i, 1] - u_post_grid[j, 1] + u_curr
+        p_joint = p_deal_3opp[i] * p_deal_3opp[j]  # (34,)
+        delta_u_2nd = delta_u_2nd + p_joint * super_cliff
+
+    delta_u_normal_34 = delta_u_1st + delta_u_2nd  # (34,)
+    delta_u_aka_34 = jnp.sum(p_deal_3opp * exp_du_given_ron_aka, axis=0) + delta_u_2nd  # (34,)
+
+    # Map cleanly onto the 87-action space (ONLY discard actions 0..36 & 71!)
+    aka_idx = jnp.asarray(RED_FIVE_TILE_TYPES, dtype=jnp.int32)  # [4, 13, 22]
+    safe_ld = jnp.clip(last_draw_type.astype(jnp.int32), 0, NUM_TILES - 1)
+    has_draw = last_draw_type >= 0
+    tsumo_du = jnp.where(
+        has_draw,
+        jnp.where(is_last_draw_red, delta_u_aka_34[safe_ld], delta_u_normal_34[safe_ld]),
+        0.0,
+    )
+    delta_u_ron_87 = (
+        jnp.zeros((Action.NUM_ACTION,), dtype=jnp.float32)
+        .at[0:NUM_TILES].set(delta_u_normal_34)
+        .at[34:37].set(delta_u_aka_34[aka_idx])
+        .at[Action.TSUMOGIRI].set(tsumo_du)
+    )
+
     u_if_ten = jnp.sum(cfg_probs * u_draw[:, 0])
     u_if_noten = jnp.sum(cfg_probs * u_draw[:, 1])
     in_endgame = (s_table.wall_rem <= 12).astype(jnp.float32)

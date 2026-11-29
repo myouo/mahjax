@@ -41,6 +41,7 @@ import argparse
 import json
 import pickle
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -196,7 +197,7 @@ def _build_rl_cfg(
         model=model_cfg,
         belief=bel_cfg,
         grp=grp_cfg,
-        oracle=OracleConfig(replay_updates=6),
+        oracle=OracleConfig(replay_updates=6, compute_dtype=str(args.compute_dtype)),
         rnad=RNaDConfig(
             freeze_belief=True,
             use_public_value=True,
@@ -289,6 +290,7 @@ def _train_br(
         grp_params_init=grp_params,
         enable_self_healing=True,
         multi_gpu=True,
+        reset_mode=str(args.reset_mode),
         verbose=True,
         log_every=5,
         checkpoint_path=ckpt,
@@ -374,9 +376,12 @@ def main(argv: Optional[List[str]] = None) -> None:  # noqa: C901
     p.add_argument("--br-updates", type=int, default=80)
     p.add_argument("--br-mode", type=str, choices=("row", "col", "both"), default="both")
     p.add_argument("--warmup-updates", type=int, default=0)
-    p.add_argument("--num-envs", type=int, default=32)
+    _n_dev_default = max(int(jax.local_device_count()), 1)
+    p.add_argument("--num-envs", type=int, default=32 * _n_dev_default)
+    p.add_argument("--minibatch-size", type=int, default=512 * _n_dev_default)
     p.add_argument("--num-steps", type=int, default=256)
-    p.add_argument("--minibatch-size", type=int, default=512)
+    p.add_argument("--reset-mode", type=str, choices=("gated", "select"), default="gated")
+    p.add_argument("--compute-dtype", type=str, choices=("float32", "bfloat16"), default="float32")
     p.add_argument("--opp-temperature", type=float, default=1.0)
     p.add_argument("--alpha-start", type=float, default=0.12)
     p.add_argument("--seed", type=int, default=0)
@@ -431,6 +436,9 @@ def main(argv: Optional[List[str]] = None) -> None:  # noqa: C901
     model_cfg = ModelConfig(**d_bc["model_config"])
     bel_cfg = BeliefConfig(**d_bel["config"])
     grp_cfg = GRPConfig(**d_grp["config"])
+    model_cfg = replace(model_cfg, compute_dtype=str(args.compute_dtype))
+    bel_cfg = replace(bel_cfg, compute_dtype=str(args.compute_dtype))
+    grp_cfg = replace(grp_cfg, compute_dtype=str(args.compute_dtype))
     policy_model = SovereignPolicyNet(config=model_cfg)
     belief_model = BeliefNet(config=bel_cfg)
     grp_model = GRPNet(config=grp_cfg)

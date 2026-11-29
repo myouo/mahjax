@@ -95,7 +95,12 @@ def train_belief(
     opt_state = optimizer.init(params)
 
     n_devices = jax.local_device_count() if multi_gpu else 1
-    use_pmap = n_devices > 1 and (cfg.batch_size % n_devices == 0)
+    if n_devices > 1 and cfg.batch_size % n_devices != 0:
+        raise ValueError(
+            f"Belief batch_size={cfg.batch_size} must be divisible by the {n_devices} local "
+            "devices (or pass multi_gpu=False to run on one device deliberately)."
+        )
+    use_pmap = n_devices > 1
 
     def _loss_and_grads(p, batch, step_key):
         w_opp_5d = _extract_w_opp_5d(batch["w_table_abs"], batch["current_player"], step_key, cfg.utility_dropout)

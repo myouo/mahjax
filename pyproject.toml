@@ -31,7 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 rl = [
-    "flax>=0.10.0",
+    "flax>=0.12.12",  # force_fp32_for_softmax for bf16 attention
     "optax>=0.2.4",
     "tqdm>=4.66.0",
 ]

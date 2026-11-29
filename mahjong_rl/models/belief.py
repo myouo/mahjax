@@ -64,6 +64,7 @@ class BeliefNet(nn.Module):
             attn_heads=self.config.attn_heads,
             se_reduction=4,
             global_hidden_dim=self.config.global_hidden_dim,
+            compute_dtype=self.config.compute_dtype,
         )(
             planes=planes,
             cond_vec=cond_vec,
@@ -72,6 +73,11 @@ class BeliefNet(nn.Module):
             river_valid_mask=river_valid_mask,
         )
 
+        # The belief heads stay fp32: BCE, softmax and temperature calibration
+        # are numerically sensitive, and these layers are small.
+        x_34 = x_34.astype(jnp.float32)
+        g = g.astype(jnp.float32)
+        river_feat = river_feat.astype(jnp.float32)
         g_tile = jnp.broadcast_to(g[:, None, :], (bsz, NUM_TILES, g.shape[-1]))
         xg = jnp.concatenate([x_34, g_tile], axis=-1)  # (B, 34, C + G)
         xg_suits = xg[:, :27, :]

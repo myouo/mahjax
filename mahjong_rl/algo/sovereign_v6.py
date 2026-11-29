@@ -41,6 +41,15 @@ def masked_mean(values: jnp.ndarray, mask: jnp.ndarray, eps: float = 1e-8) -> jn
     return jnp.sum(jnp.where(m > 0.5, values, 0.0)) / jnp.maximum(jnp.sum(m), eps)
 
 
+def masked_weighted_mean(
+    values: jnp.ndarray, mask: jnp.ndarray, weights: jnp.ndarray, eps: float = 1e-8
+) -> jnp.ndarray:
+    """Weighted mean over ``mask``; weights are zeroed outside the mask."""
+    m = mask.astype(jnp.float32)
+    w = m * weights.astype(jnp.float32)
+    return jnp.sum(jnp.where(m > 0.5, values * w, 0.0)) / jnp.maximum(jnp.sum(w), eps)
+
+
 def masked_categorical_log_probs(logits: jnp.ndarray, legal_mask: jnp.ndarray) -> jnp.ndarray:
     """Compute log-probabilities over legal actions (illegal entries set to `NEG_INF`)."""
     mask = legal_mask.astype(jnp.bool_)
@@ -235,8 +244,29 @@ def compute_policy_loss_v6(
     shield_per_step = jnp.sum(jnp.where(out_of_support, pi_probs * penalty_weight, 0.0), axis=-1)
     shield_loss = jnp.asarray(shield_lambda, dtype=jnp.float32) * masked_mean(shield_per_step, active_mask)
 
-    entropy = masked_mean(masked_entropy(logits, mask), active_mask)
-    ent_bonus = -ent_coef * entropy
+    # Optional per-decision-type weights (default 1.0 -> identical to masked_mean).
+    # Riichi/call decisions are rare but high impact; upweighting them increases
+    # their share of the policy gradient without touching the value/rank heads.
+    riichi_w = float(cfg.riichi_loss_weight)
+    call_w = float(cfg.call_loss_weight)
+    call_actions = mask[:, Action.PON : Action.CHI_R_RED + 1]
+    row_w = jnp.ones_like(active_mask, dtype=jnp.float32)
+    if riichi_w != 1.0:
+        row_w = row_w + (riichi_w - 1.0) * mask[:, Action.RIICHI].astype(jnp.float32)
+    if call_w != 1.0:
+        row_w = row_w + (call_w - 1.0) * jnp.any(call_actions, axis=-1).astype(jnp.float32)
+
+    entropy_raw = masked_mean(masked_entropy(logits, mask), active_mask)
+    if riichi_w != 1.0 or call_w != 1.0:
+        ppo_loss = -masked_weighted_mean(jnp.minimum(surr1, surr2), active_mask, row_w)
+        rnad_loss = alpha * masked_weighted_mean(kl_rnad, active_mask, row_w)
+        shield_loss = jnp.asarray(shield_lambda, dtype=jnp.float32) * masked_weighted_mean(
+            shield_per_step, active_mask, row_w
+        )
+        ent_bonus = -ent_coef * masked_weighted_mean(masked_entropy(logits, mask), active_mask, row_w)
+    else:
+        ent_bonus = -ent_coef * entropy_raw
+    entropy = entropy_raw
     total_loss = ppo_loss + rnad_loss + shield_loss + ent_bonus
 
     # Diagnostics (strictly over active_mask)
@@ -262,6 +292,9 @@ def compute_policy_loss_v6(
         "policy_loss": total_loss,
         "ppo_loss": ppo_loss,
         "rnad_kl": masked_mean(kl_rnad, active_mask),
+        # Diagnostic only. The behavioral anchor is the R-NaD term above
+        # (alpha * KL(pi || rho), with rho a 10% BC / 0.5% uniform mix), not a
+        # direct bc_kl penalty; this metric must not be read as a loss weight.
         "bc_kl": bc_kl,
         "shield_loss": shield_loss,
         "approx_kl": approx_kl,
@@ -507,13 +540,26 @@ def _pmap_sharding(n_devices: int) -> jax.sharding.NamedSharding:
 
 
 def replicate_for_pmap(tree: Any, n_devices: int) -> Any:
-    """Replicate a PyTree onto `n_devices` with explicit leading-axis `NamedSharding` (JAX 0.4–0.12 safe)."""
+    """Replicate a PyTree onto `n_devices` with explicit leading-axis `NamedSharding` (JAX 0.4–0.12 safe).
+
+    Host NumPy leaves take the historical one-broadcast + one-upload path. Leaves
+    that are already device arrays (an in-training snapshot, a psro pool member
+    loaded once) are broadcast on device instead: the old code always did a
+    blocking ``device_get`` and re-uploaded them, which is why the PSRO
+    params-identity cache never amortized anything.
+    """
     sharding = _pmap_sharding(n_devices)
+    leaves = jax.tree_util.tree_leaves(tree)
+    all_host = all(isinstance(x, np.ndarray) for x in leaves)
 
     def _put(x):
-        a = np.asarray(jax.device_get(x))
-        b = np.broadcast_to(a, (n_devices,) + a.shape).copy()
-        return jax.device_put(b, sharding)
+        if all_host:
+            a = np.asarray(x)
+            b = np.broadcast_to(a, (n_devices,) + a.shape).copy()
+            return jax.device_put(b, sharding)
+        a = jnp.asarray(x)
+        replicated = jnp.broadcast_to(a[None], (n_devices,) + a.shape)
+        return jax.device_put(replicated, sharding)
 
     return jax.tree_util.tree_map(_put, tree)
 
@@ -521,7 +567,13 @@ def replicate_for_pmap(tree: Any, n_devices: int) -> Any:
 def shard_for_pmap(tree: Any, n_devices: int) -> Any:
     """Place a leading-axis `(n_devices, ...)` PyTree across `n_devices` with explicit `NamedSharding`."""
     sharding = _pmap_sharding(n_devices)
-    return jax.tree_util.tree_map(lambda x: jax.device_put(np.asarray(jax.device_get(x)), sharding), tree)
+
+    def _put(x):
+        if isinstance(x, (jax.Array, jnp.ndarray)):
+            return jax.device_put(x, sharding)
+        return jax.device_put(np.asarray(x), sharding)
+
+    return jax.tree_util.tree_map(_put, tree)
 
 
 # =============================================================================
@@ -625,8 +677,18 @@ class SelfHealingManager:
         self.snapshots = deque(maxlen=max(1, int(self.max_snapshots)))
         self.riichi_window = deque(maxlen=max(1, int(self.cfg.riichi_probe_window)))
 
-    def save_checkpoint(self, step: int, payload: Dict[str, Any]) -> None:
-        self.snapshots.append({"step": step, "payload": jax.device_get(payload)})
+    def save_checkpoint(self, step: int, payload: Dict[str, Any], *, to_host: bool = True) -> None:
+        """Snapshot the current iterate for rollback.
+
+        ``to_host=True`` keeps the historical behavior (NumPy arrays, zero
+        device footprint). Training passes ``to_host=False`` and supplies
+        already-unreplicated device arrays, so a per-update snapshot no longer
+        costs a synchronous ~30 MB device-to-host copy; JAX arrays are
+        immutable, so holding the old buffers is safe.
+        """
+        self.snapshots.append(
+            {"step": step, "payload": jax.device_get(payload) if to_host else payload}
+        )
         self.consecutive_heals = 0
         self.riichi_window.clear()
 

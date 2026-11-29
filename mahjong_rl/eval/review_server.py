@@ -703,12 +703,19 @@ def create_app(
             scores_100 = np.asarray([s // 100 for s in init_scores], dtype=np.int32)
             round_label = str(round_meta.get("round_label") or format_round_label(round_num, honba))
 
+            raw_init_wind = round_meta.get("init_wind")
+            init_wind = (
+                jnp.asarray(raw_init_wind, dtype=jnp.int8)
+                if raw_init_wind is not None
+                else jnp.arange(4, dtype=jnp.int8)
+            )
             st = _init_round_state_from_deck(
                 jnp.asarray(deck),
                 jnp.asarray(round_num),
                 jnp.asarray(honba),
                 jnp.asarray(kyotaku),
                 jnp.asarray(dealer),
+                init_wind,
                 jnp.asarray(scores_100),
                 round_limit=7,
             )

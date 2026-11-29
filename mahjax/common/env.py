@@ -49,6 +49,8 @@ class MahjongEnv(Env):
         order_points: Optional[List[int]] = None,
         game_config: Optional[GameConfig] = None,
         round_end: Literal["auto", "confirm"] = "auto",
+        auto_skip_forced: bool = False,
+        max_auto_skip: int = 4,
     ):
         num_players = self.State.constants.NUM_PLAYERS
         if round_mode not in ("single", "east", "half"):
@@ -71,6 +73,13 @@ class MahjongEnv(Env):
         self.order_points = [0] * num_players if order_points is None else order_points
         self.game_config = self.RED if game_config is None else game_config
         self.round_end = round_end
+        if auto_skip_forced and round_end != "auto":
+            raise ValueError(
+                "auto_skip_forced requires round_end='auto': under 'confirm' the "
+                "per-seat DUMMY rotations are forced too and must not be skipped."
+            )
+        self.auto_skip_forced = bool(auto_skip_forced)
+        self.max_auto_skip = max(1, int(max_auto_skip))
 
     def init(self, key: PRNGKey) -> GameState:
         """Return the initial state. Note that no internal state of
@@ -104,6 +113,31 @@ class MahjongEnv(Env):
                 "step() requires a PRNG key: a step that ends a round deals the "
                 "next wall from it, and the state carries no rng of its own."
             )
+        state = self._step_once(state, action, key)
+        if not self.auto_skip_forced:
+            return state
+        # A decision with exactly one legal action is deterministic. Auto-play it
+        # (mostly a riichi player's forced tsumogiri) so the policy/rollout only
+        # sees real decisions. Reward from the skipped actions is accumulated so
+        # the returned reward is still the sum over the whole auto-played chain.
+        def _cond(c):
+            s_i, i = c
+            n_legal = jnp.sum(s_i.legal_action_mask.astype(jnp.int32))
+            return (i < self.max_auto_skip) & (n_legal == 1) & ~s_i.terminated & ~s_i.truncated
+
+        def _body(c):
+            s_i, i = c
+            forced = jnp.argmax(s_i.legal_action_mask.astype(jnp.int32)).astype(jnp.int32)
+            carried_reward = s_i.rewards
+            nxt = self._step_once(s_i, forced, jax.random.fold_in(key, i + jnp.int32(1)))
+            nxt = _replace_state(nxt, rewards=nxt.rewards + carried_reward)
+            return nxt, i + jnp.int32(1)
+
+        state, _ = jax.lax.while_loop(_cond, _body, (state, jnp.int32(0)))
+        return state
+
+    def _step_once(self, state: GameState, action: ArrayLike, key: PRNGKey) -> GameState:
+        """One engine action, with the round-end/illegal/terminated handling."""
         is_illegal = ~state.legal_action_mask[action]
         current_player = state.current_player
         state = _replace_state(
@@ -113,10 +147,22 @@ class MahjongEnv(Env):
         )
 
 
-        stepped_state = _replace_state(
-            self.logic._step(state, action, key, self.game_config, self.round_end),
-            step_count=state.step_count + 1,
-        )
+        # The round-end branch needs a freshly dealt wall. The action dispatch
+        # already deals one from the same key (the deal depends only on the key,
+        # constants and config), so reuse it instead of dealing a second,
+        # bit-identical wall in the same step. 3-player logic keeps the old path
+        # and recomputes the deal only when a round actually ends.
+        step_with_prepared = getattr(self.logic, "_step_with_prepared", None)
+        if step_with_prepared is not None:
+            stepped, prepared_next_round = step_with_prepared(
+                state, action, key, self.game_config, self.round_end
+            )
+        else:
+            stepped, prepared_next_round = (
+                self.logic._step(state, action, key, self.game_config, self.round_end),
+                None,
+            )
+        stepped_state = _replace_state(stepped, step_count=state.step_count + 1)
         state = jax.lax.cond(
             (state.terminated | state.truncated),
             lambda: _replace_state(state, rewards=jnp.zeros_like(state.rewards)),
@@ -137,7 +183,9 @@ class MahjongEnv(Env):
             # branches of the action dispatch. Not inside the cond: under ``vmap``,
             # with a predicate per env, a cond copies each of its operands once per
             # env, and the deal would make the 22 MiB yaku table one of them.
-            next_round_state = _start_next_round_or_end_game(state, key, self.game_config)
+            next_round_state = _start_next_round_or_end_game(
+                state, key, self.game_config, prepared=prepared_next_round
+            )
             state = jax.lax.cond(
                 state.round_state.terminated_round & ~state.terminated,
                 lambda: next_round_state,

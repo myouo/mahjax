@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import queue
 import threading
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -61,7 +61,10 @@ class ShardBatchLoader:
                 batch_idx = idxs[start : start + self.batch_size]
                 if batch_idx.size == 0:
                     continue
-                if self.drop_last and n >= self.batch_size and batch_idx.size < self.batch_size:
+                # ``drop_last`` must also drop a whole-shard tail shorter than
+                # the batch: it used to be yielded with a ragged shape, causing
+                # an extra XLA compile and (under pmap) a non-divisible split.
+                if self.drop_last and batch_idx.size < self.batch_size:
                     continue
                 batch = {k: v[batch_idx] for k, v in arrays.items()}
                 # Upcast lossless float16 storage planes back to float32 on batch yield

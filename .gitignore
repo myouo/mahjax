@@ -12,6 +12,7 @@ pythonenv*
 .DS_Store
 mahjax.egg-info
 __pycache__
+.jax_cache/
 profile_logs
 fig
 uv.lock

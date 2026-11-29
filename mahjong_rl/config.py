@@ -27,6 +27,8 @@ class ModelConfig:
     beta_offense_max: float = 3.0
     # Logit centering & bidirectional bound: max odds ratio = exp(16) ~ 8.88e6
     logit_clip_bound: float = 8.0
+    # Backbone GEMM dtype. Params/Adam stay fp32; "bfloat16" is the TPU fast path.
+    compute_dtype: str = "float32"
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class BeliefConfig:
     batch_size: int = 512
     num_epochs: int = 5
     seed: int = 0
+    compute_dtype: str = "float32"
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,8 @@ class GRPConfig:
     lr: float = 3e-4
     batch_size: int = 1024
     num_epochs: int = 10
+    # Accepted for uniform plumbing; GRPNet stays fp32 (tiny + Sinkhorn).
+    compute_dtype: str = "float32"
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,7 @@ class OracleConfig:
     grad_clip_norm: float = 1.0
     replay_updates: int = 6
     update_epochs: int = 1
+    compute_dtype: str = "float32"
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,15 @@ class RNaDConfig:
 
     # PPO-Clip + R-NaD KL Magnet (outer_reset_steps=0 keeps permanent BC anchor)
     clip_eps: float = 0.20
+    # Optional per-decision-type loss weights. 1.0 = plain masked mean.
+    # Riichi/call decisions are ~2.4%/18% of active decisions but high impact.
+    riichi_loss_weight: float = 1.0
+    call_loss_weight: float = 1.0
+    # Optional PPO KL-targeted LR controller: 0 disables. When > 0, the next
+    # update's policy LR is scaled by sqrt(target_kl / approx_kl), clipped to
+    # [0.25x, 8x] of the base LR. This counteracts the very small KL of the
+    # conservative 3e-5 base LR without changing the objective.
+    target_kl: float = 0.0
     alpha_rnad: float = 0.12
     outer_reset_steps: int = 0  # 0 = permanent BC anchor; >0 resets rho_base periodically
     pfsp_snapshot_interval: int = 200  # Snapshot interval into PFSP/outer pool when outer_reset_steps=0
@@ -153,6 +168,13 @@ class RNaDConfig:
 
     # Freeze Phase 0 calibrated BeliefNet during RL by default to prevent Ron-truncation poisoning
     freeze_belief: bool = True
+    # In the public-value path the Oracle is a pure auxiliary branch: the policy
+    # targets come from the public rank head, and no policy/value gradient flows
+    # into the Oracle. Once the warmup readiness gate has used it, continuing to
+    # train it costs ~20% of the update for a converged auxiliary CE. Set False
+    # to train it only through warmup. Legacy use_public_value=False must keep
+    # this True (the Oracle drives the policy advantage there).
+    train_oracle_after_warmup: bool = True
     # Sparse static-capacity legal-ron compaction when freeze_belief=False (auto-floored to 2 * n_per_dev)
     ron_k_max: int = 8192
     # Meta-table pool & PFSP opponent sampling
@@ -212,6 +234,10 @@ class RLConfig:
 
     env_name: Literal["red_4p", "no_red_4p"] = "red_4p"
     round_mode: Literal["single", "east", "half"] = "half"
+    # Auto-play decisions with exactly one legal action (mostly a riichi
+    # player's forced tsumogiri) inside env.step, so the network is only called
+    # at real decisions. Off by default for API/test compatibility.
+    auto_skip_forced: bool = False
 
     model: ModelConfig = field(default_factory=ModelConfig)
     belief: BeliefConfig = field(default_factory=BeliefConfig)

@@ -25,36 +25,61 @@ from .hand import THIRTEEN_ORPHAN_IDX
 
 
 def load_shanten_cache():
+    """Load the 9-column meld-cost table, packed to 2 bits per column.
+
+    The shipped table is ``(2_031_250, 9)`` uint32 with every entry in ``0..3``
+    (69.7 MB). Packing the nine 2-bit fields of each row into one uint32 cuts
+    the resident table 9x (7.75 MB) and turns ``Shanten.normal``'s 36 uint32
+    gathers into 4 gathers plus shifts/masks.
+    """
     with resources.as_file(resources.files("mahjax._src.cache").joinpath("shanten_cache.npz")) as path:
         with np.load(path, allow_pickle=False) as data:
-            return jnp.asarray(data["data"], dtype=jnp.uint32)
+            raw = np.asarray(data["data"], dtype=np.uint32)
+    if raw.ndim != 2 or raw.shape[1] != 9:
+        raise ValueError(f"shanten cache must be (N, 9), got {raw.shape}")
+    if int(raw.max()) > 3:
+        raise ValueError(f"shanten cache values must fit in 2 bits, got max {int(raw.max())}")
+    packed = np.zeros((raw.shape[0],), dtype=np.uint32)
+    for col in range(9):
+        packed |= raw[:, col] << np.uint32(2 * col)
+    return jnp.asarray(packed)
 
 
 class Shanten:
     # See the link below for the algorithm details.
     # https://github.com/sotetsuk/pgx/pull/123
-    CACHE = load_shanten_cache()
+    CACHE = load_shanten_cache()  # (n_codes,) packed 9x2-bit fields
     # Flatten once at load time to avoid per-instance materialization in XLA.
     CACHE_FLAT = CACHE.reshape(-1)
 
     @staticmethod
+    def _held_candidates(hand: Array) -> tuple[Array, Array]:
+        """Top-14 held tile ids (all nonzero counts; a 14-tile hand has at most
+        14 distinct ids) and the (14, 34) hands after discarding each."""
+        idx = jnp.argsort(-hand, stable=True)[:14]
+        eye = jnp.eye(34, dtype=hand.dtype)
+        cand = jnp.maximum(hand[None, :] - eye[idx], 0)  # (14, 34)
+        return idx, cand
+
+    @staticmethod
     def discard(hand: Array) -> Array:
         # Cond-free formulation: wrapping Shanten.number in lax.cond under the
-        # 34-way vmap makes XLA materialize a copy of the ~70MiB CACHE per lane
-        # (74GiB temp at batch 32); computing all candidates and masking with
-        # where compiles to plain gathers with ~0 temp memory.
-        eye = jnp.eye(34, dtype=hand.dtype)
-        cand = jnp.maximum(hand[None, :] - eye, 0)  # (34, 34)
-        res = jax.vmap(Shanten.number)(cand)  # (34,)
-        return jnp.where(hand > 0, res, jnp.int32(6))
+        # 34-way vmap makes XLA materialize a copy of the CACHE per lane; plain
+        # gathers with where compile to ~0 temp memory. Only held tiles can be
+        # discarded and there are at most 14 of them, so the other 20 lanes are
+        # filled with the same sentinel they always got.
+        idx, cand = Shanten._held_candidates(hand)
+        res = jax.vmap(Shanten.number)(cand)  # (14,)
+        res = jnp.where(hand[idx] > 0, res, jnp.int32(6))
+        return jnp.full((34,), jnp.int32(6), dtype=jnp.int32).at[idx].set(res)
 
     @staticmethod
     def detailed_discard(hand: Array) -> Array:
-        # See discard() for why this avoids lax.cond.
-        eye = jnp.eye(34, dtype=hand.dtype)
-        cand = jnp.maximum(hand[None, :] - eye, 0)  # (34, 34)
-        res = jax.vmap(Shanten.detailed_number)(cand)  # (34, 3)
-        return jnp.where((hand > 0)[:, None], res, jnp.int32(6))
+        # See discard() for why this avoids lax.cond and scans only held tiles.
+        idx, cand = Shanten._held_candidates(hand)
+        res = jax.vmap(Shanten.detailed_number)(cand)  # (14, 3)
+        res = jnp.where((hand[idx] > 0)[:, None], res, jnp.int32(6))
+        return jnp.full((34, 3), jnp.int32(6), dtype=jnp.int32).at[idx].set(res)
 
     # Sentinel meaning "the hand does not hold this tile" in
     # detailed_discard_shanten. It must sit above every reachable normalized
@@ -89,10 +114,10 @@ class Shanten:
         columns are the same cache lookups with a wider output. See :meth:`discard` for
         why this must stay free of ``lax.cond``.
         """
-        eye = jnp.eye(34, dtype=hand.dtype)
-        cand = jnp.maximum(hand[None, :] - eye, 0)  # (34, 34)
-        res = jax.vmap(Shanten.detailed_number)(cand) - jnp.int32(1)  # (34, 3)
-        return jnp.where((hand > 0)[:, None], res, jnp.int32(fill))
+        idx, cand = Shanten._held_candidates(hand)
+        res = jax.vmap(Shanten.detailed_number)(cand) - jnp.int32(1)  # (14, 3)
+        res = jnp.where((hand[idx] > 0)[:, None], res, jnp.int32(fill))
+        return jnp.full((34, 3), jnp.int32(fill), dtype=jnp.int32).at[idx].set(res)
 
     @staticmethod
     def number(hand: Array) -> Array:
@@ -139,9 +164,9 @@ class Shanten:
         suited = hand[:27].astype(jnp.int32).reshape(3, 9) @ powers
         honors = hand[27:34].astype(jnp.int32) @ powers[2:] + 5**9
         codes = jnp.concatenate([suited, honors[None]])
-        rows = jnp.take(
-            Shanten.CACHE_FLAT, codes[:, None] * 9 + jnp.arange(9, dtype=jnp.int32)
-        ).astype(jnp.int32)
+        packed = jnp.take(Shanten.CACHE_FLAT, codes)  # (4,) one gather per suit/honors code
+        shifts = jnp.arange(9, dtype=jnp.uint32) * jnp.uint32(2)
+        rows = ((packed[:, None] >> shifts[None, :]) & jnp.uint32(3)).astype(jnp.int32)
 
         # Cache columns: four meld increments, pair cost, four increments with a pair.
         zero = jnp.zeros((4, 1), dtype=jnp.int32)

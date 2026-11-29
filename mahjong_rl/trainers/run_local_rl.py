@@ -18,7 +18,7 @@ import json
 import os
 import pickle
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -28,7 +28,7 @@ import numpy as np
 
 import mahjax
 from mahjong_rl.algo.sovereign_v6 import replicate_for_pmap, shard_for_pmap
-from mahjong_rl.algo.utility import W_PHOENIX_7D, resolve_rule
+from mahjong_rl.algo.utility import resolve_rule
 from mahjong_rl.config import (
     BeliefConfig,
     EvalConfig,
@@ -91,9 +91,14 @@ class _CompiledDuplicateVsBCEvaluator:
         raw_rank_points = (
             self.rule_spec.raw if eval_cfg.rank_points is None else eval_cfg.rank_points
         )
-        rank_pts_arr = jnp.asarray(raw_rank_points, dtype=jnp.float32)
+        # Host constant (see w_rule_host): a device array closed over pmap
+        # would conflict with the sharded arguments.
+        rank_pts_arr = np.asarray(raw_rank_points, dtype=np.float32)
         self.pt_null = float(np.mean(np.asarray(raw_rank_points, dtype=np.float32)))
         self.pt_spread = float(raw_rank_points[0] - raw_rank_points[3])
+        # Host NumPy constant: a device array closed over a pmap would carry a
+        # single-device sharding and conflict with the sharded pmap arguments.
+        self.w_rule_host = np.asarray(self.rule_spec.w, dtype=np.float32)
 
         def eval_chunk(cand_pol, cand_bel, base_pol, base_bel, init_keys, step_seeds):
             cand_actor = make_v6_policy_actor(
@@ -103,7 +108,7 @@ class _CompiledDuplicateVsBCEvaluator:
                 cand_bel,
                 grp_model,
                 self.grp_params,
-                w_rule=W_PHOENIX_7D,
+                w_rule=self.w_rule_host,
                 opp_rules_known=False,
                 belief_t_cal=self.belief_t_cal,
                 greedy=True,
@@ -115,7 +120,7 @@ class _CompiledDuplicateVsBCEvaluator:
                 base_bel,
                 grp_model,
                 self.grp_params,
-                w_rule=W_PHOENIX_7D,
+                w_rule=self.w_rule_host,
                 opp_rules_known=False,
                 belief_t_cal=self.belief_t_cal,
                 greedy=True,
@@ -285,11 +290,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Clean Sovereign-Mahjong V6 RL trainer from Phase 0 checkpoints.")
     parser.add_argument("--ckpt-dir", type=Path, default=Path("checkpoints/sovereign_v6"))
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (defaults to --ckpt-dir)")
+    _n_dev_default = max(int(jax.local_device_count()), 1)
     parser.add_argument(
         "--num-envs",
         type=int,
-        default=32,
-        help="Parallel games per rollout (GPU batch). Raise until VRAM is the limit.",
+        default=32 * _n_dev_default,
+        help="Global parallel games per rollout (32 per device by default). Raise until HBM/VRAM is the limit.",
     )
     parser.add_argument(
         "--num-steps",
@@ -302,8 +308,17 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--outer-reset-steps", type=int, default=0)
     parser.add_argument("--pfsp-snapshot-interval", type=int, default=200)
     parser.add_argument("--update-epochs", type=int, default=2)
-    parser.add_argument("--minibatch-size", type=int, default=512)
+    parser.add_argument("--minibatch-size", type=int, default=512 * _n_dev_default)
     parser.add_argument("--policy-lr", type=float, default=3e-5)
+    parser.add_argument("--riichi-loss-weight", type=float, default=1.0)
+    parser.add_argument("--call-loss-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--target-kl",
+        type=float,
+        default=0.0,
+        help="PPO adaptive LR target KL (0 disables); scales the next update's "
+        "policy LR by sqrt(target/approx_kl), clipped to [0.25x, 8x].",
+    )
     parser.add_argument("--alpha-rnad", type=float, default=0.12)
     parser.add_argument("--rho-mix-bc", type=float, default=0.10)
     parser.add_argument("--rho-mix-uniform", type=float, default=0.005)
@@ -316,6 +331,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--opp-temperature", type=float, default=0.35)
     parser.add_argument("--oracle-replay-updates", type=int, default=6)
     parser.add_argument("--freeze-belief", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--auto-skip-forced",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Auto-play single-legal-action steps inside env.step (mostly riichi "
+        "forced tsumogiri); the policy is only called at real decisions.",
+    )
+    parser.add_argument(
+        "--freeze-oracle-after-warmup",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Public-value path only: stop training the auxiliary Oracle after the "
+        "warmup readiness gate (the policy target does not use it).",
+    )
     parser.add_argument(
         "--public-value",
         action=argparse.BooleanOptionalAction,
@@ -336,6 +365,19 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--log-every", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--multi-gpu", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--reset-mode",
+        choices=("gated", "select"),
+        default="gated",
+        help="Auto-reset mode: 'gated' resets only when some lane finished; "
+        "'select' computes the deal every step (TPU A/B fallback).",
+    )
+    parser.add_argument(
+        "--compute-dtype",
+        choices=("float32", "bfloat16"),
+        default="float32",
+        help="Backbone GEMM dtype. Params/Adam stay fp32. Use bfloat16 on TPU.",
+    )
     args = parser.parse_args(argv)
 
     ckpt_dir = Path(args.ckpt_dir)
@@ -356,6 +398,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     model_cfg = ModelConfig(**d_bc["model_config"])
     bel_cfg = BeliefConfig(**d_bel["config"])
     grp_cfg = GRPConfig(**d_grp["config"])
+    # Old Phase-0 pickles lack the field and get the fp32 default; the CLI flag
+    # overrides only the compute dtype, never the architecture.
+    model_cfg = replace(model_cfg, compute_dtype=str(args.compute_dtype))
+    bel_cfg = replace(bel_cfg, compute_dtype=str(args.compute_dtype))
+    grp_cfg = replace(grp_cfg, compute_dtype=str(args.compute_dtype))
     bc_params = jax.device_put(d_bc["params"])
     bel_params = jax.device_put(d_bel["params"])
     grp_params = jax.device_put(d_grp["params"])
@@ -396,7 +443,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         model=model_cfg,
         belief=bel_cfg,
         grp=grp_cfg,
-        oracle=OracleConfig(replay_updates=int(args.oracle_replay_updates)),
+        oracle=OracleConfig(
+            replay_updates=int(args.oracle_replay_updates),
+            compute_dtype=str(args.compute_dtype),
+        ),
         rnad=RNaDConfig(
             lambda_intra=float(args.lambda_intra),
             lambda_inter=float(args.lambda_inter),
@@ -409,10 +459,14 @@ def main(argv: Optional[List[str]] = None) -> None:
             rho_mix_uniform=float(args.rho_mix_uniform),
             entropy_coef=float(args.entropy_coef),
             policy_lr=float(args.policy_lr),
+            target_kl=float(args.target_kl),
+            riichi_loss_weight=float(args.riichi_loss_weight),
+            call_loss_weight=float(args.call_loss_weight),
             phoenix_7d_only=bool(args.phoenix_7d_only),
             pfsp_frac=float(args.pfsp_frac),
             opp_temperature=float(args.opp_temperature),
             freeze_belief=bool(args.freeze_belief),
+            train_oracle_after_warmup=not bool(args.freeze_oracle_after_warmup),
             ron_k_max=max(8192, 2 * n_per_dev),
             warmup_updates=int(args.warmup_updates),
             audit_interval=25,
@@ -429,6 +483,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             max_p_riichi_legal=0.95 if args.public_value else 0.78,
             safe_snapshot_max_p_riichi=0.90 if args.public_value else 0.65,
         ),
+        auto_skip_forced=bool(args.auto_skip_forced),
         num_envs=int(args.num_envs),
         num_steps=int(args.num_steps),
         num_updates=int(args.num_updates),
@@ -460,7 +515,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     evaluator: Optional[_CompiledDuplicateVsBCEvaluator] = None
 
-    def _on_checkpoint(completed_upd: int, saved_resume_path: Path) -> None:
+    def _on_checkpoint_state(completed_upd: int, d: Dict[str, Any]) -> None:
         nonlocal evaluator
         if args.eval_every <= 0:
             return
@@ -471,8 +526,6 @@ def main(argv: Optional[List[str]] = None) -> None:
         if any(int(r.get("update", -1)) == int(completed_upd) for r in eval_records):
             return
 
-        with open(saved_resume_path, "rb") as f:
-            d = pickle.load(f)
         cand_pol = d.get("params_pi", d.get("policy_params"))
         cand_bel = d.get("params_b_ema", d.get("belief_ema_params"))
         hist = d.get("history") or []
@@ -571,12 +624,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         grp_params_init=grp_params,
         enable_self_healing=True,
         multi_gpu=bool(args.multi_gpu),
+        reset_mode=str(args.reset_mode),
         verbose=True,
         log_every=int(args.log_every),
         resume_path=resume_in,
         checkpoint_path=resume_dst,
         checkpoint_every=int(args.checkpoint_every),
-        on_checkpoint=_on_checkpoint if args.eval_every > 0 else None,
+        on_checkpoint_state=_on_checkpoint_state if args.eval_every > 0 else None,
     )
 
     _atomic_dump_pkl(

@@ -182,7 +182,12 @@ def train_bc(
     opt_state = optimizer.init(params)
 
     n_devices = jax.local_device_count() if multi_gpu else 1
-    use_pmap = n_devices > 1 and (cfg.batch_size % n_devices == 0)
+    if n_devices > 1 and cfg.batch_size % n_devices != 0:
+        raise ValueError(
+            f"BC batch_size={cfg.batch_size} must be divisible by the {n_devices} local "
+            "devices (or pass multi_gpu=False to run on one device deliberately)."
+        )
+    use_pmap = n_devices > 1
 
     def _loss_and_grads(p, p_bel, p_grp, batch, step_key):
         w_me, (du_ron_3opp, du_ron_87, du_agari_3, du_ryu, call_threat) = _compute_batch_trinity(

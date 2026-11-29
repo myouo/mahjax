@@ -23,7 +23,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-import mahjax
 from mahjong_rl.algo.sovereign_v6 import (
     compute_binary_roc_auc,
     compute_brier_4rank,
@@ -35,8 +34,7 @@ from mahjong_rl.algo.sovereign_v6 import (
 from mahjong_rl.algo.utility import W_M_LEAGUE, W_PHOENIX_7D, W_PHOENIX_10D
 from mahjong_rl.config import BCConfig, BeliefConfig, EvalConfig, GRPConfig, ModelConfig
 from mahjong_rl.data.shard_loader import ShardBatchLoader
-from mahjong_rl.eval.duplicate_eval import evaluate_duplicate_1v3
-from mahjong_rl.eval.mjai_bridge import make_v6_policy_actor
+from mahjong_rl.eval.compiled_eval import CompiledDuplicateEvaluator
 from mahjong_rl.jax_runtime import enable_persistent_compilation_cache
 from mahjong_rl.trainers.train_bc import _compute_batch_trinity, train_bc
 from mahjong_rl.trainers.train_belief import _extract_w_opp_5d, train_belief
@@ -308,6 +306,7 @@ def main() -> None:
     parser.add_argument("--bc-epochs", type=int, default=4)
     parser.add_argument("--eval-walls", type=int, default=25, help="Duplicate 1v3 walls (4 * walls full hanchans)")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--compute-dtype", type=str, choices=("float32", "bfloat16"), default="float32")
     args = parser.parse_args()
 
     all_shards = sorted(args.shard_dir.glob("shard_*.npz"))
@@ -326,11 +325,16 @@ def main() -> None:
         "val_shards": [str(p) for p in val_shards],
     }
 
+    # Per-device batches are what the TPU MXU sees; scale the global Phase-0
+    # batches so every chip gets >=128 samples (GRP 1024 global is 128 on 8 chips).
+    _n_dev = max(int(jax.local_device_count()), 1)
     # ------------------------------------------------------------------
     # 1. Phase 0-B: Birkhoff (4, 4) GRP_base
     # ------------------------------------------------------------------
     t0 = time.perf_counter()
-    grp_cfg = GRPConfig(num_epochs=args.grp_epochs, batch_size=1024)
+    grp_cfg = GRPConfig(
+        num_epochs=args.grp_epochs, batch_size=1024, compute_dtype=str(args.compute_dtype)
+    )
     print(f"\n=== Phase 0-B: Training Birkhoff GRP_base ({grp_cfg.num_epochs} epochs) ===", flush=True)
     grp_model, grp_params, grp_hist = train_grp(train_shards, cfg=grp_cfg, seed=args.seed)
     grp_val = evaluate_grp_val(grp_model, grp_params, val_shards)
@@ -343,7 +347,12 @@ def main() -> None:
     # 2. Phase 0-A: 36x Equivariant BeliefNet + Held-Out Temperature Scaling
     # ------------------------------------------------------------------
     t1 = time.perf_counter()
-    bel_cfg = BeliefConfig(num_epochs=args.belief_epochs, batch_size=512, seed=args.seed)
+    bel_cfg = BeliefConfig(
+        num_epochs=args.belief_epochs,
+        batch_size=512 * _n_dev,
+        seed=args.seed,
+        compute_dtype=str(args.compute_dtype),
+    )
     print(f"\n=== Phase 0-A: Training 36x Equivariant BeliefNet ({bel_cfg.num_epochs} epochs) ===", flush=True)
     bel_model, bel_params, t_cal, bel_hist = train_belief(
         train_shards, cfg=bel_cfg, val_shard_paths=val_shards, suit_augment=True
@@ -361,8 +370,8 @@ def main() -> None:
     # 3. Phase 0-C: Strictly Isomorphic SovereignPolicyNet BC
     # ------------------------------------------------------------------
     t2 = time.perf_counter()
-    model_cfg = ModelConfig()
-    bc_cfg = BCConfig(model=model_cfg, num_epochs=args.bc_epochs, batch_size=512, suit_augment=True, seed=args.seed)
+    model_cfg = ModelConfig(compute_dtype=str(args.compute_dtype))
+    bc_cfg = BCConfig(model=model_cfg, num_epochs=args.bc_epochs, batch_size=512 * _n_dev, suit_augment=True, seed=args.seed)
     print(
         f"\n=== Phase 0-C: Training Strictly Isomorphic SovereignPolicyNet BC ({bc_cfg.num_epochs} epochs) ===",
         flush=True,
@@ -402,27 +411,29 @@ def main() -> None:
         flush=True,
     )
     eval_results: Dict[str, Dict[str, float]] = {}
-    for rule_name, w_rule in (
-        ("phoenix_7d", W_PHOENIX_7D),
-        ("phoenix_10d", W_PHOENIX_10D),
-        ("m_league", W_M_LEAGUE),
+    # Params- and rule-as-runtime-arguments: one compile shared by all three
+    # zero-shot rules, instead of rebuilding the actor closure and its XLA graph
+    # for each rule (the old path took three full compile+eval passes).
+    evaluator = CompiledDuplicateEvaluator(
+        policy_model=pol_model,
+        belief_model=bel_model,
+        grp_model=grp_model,
+        grp_base_params=grp_params,
+        eval_cfg=eval_cfg,
+        belief_t_cal=t_cal,
+        greedy=True,
+    )
+    for label, rule_key, w_rule in (
+        ("phoenix_7d", "7d", W_PHOENIX_7D),
+        ("phoenix_10d", "10d", W_PHOENIX_10D),
+        ("m_league", "mleague", W_M_LEAGUE),
     ):
-        actor = make_v6_policy_actor(
-            policy_model=pol_model,
-            policy_params=pol_params,
-            belief_model=bel_model,
-            belief_ema_params=bel_params,
-            grp_model=grp_model,
-            grp_base_params=grp_params,
-            w_rule=w_rule,
-            opp_rules_known=False,
-            belief_t_cal=t_cal,
-            greedy=True,
+        res = evaluator.evaluate_vs_rule(
+            pol_params, bel_params, w_rule=w_rule, rule_name=rule_key
         )
-        res = evaluate_duplicate_1v3(actor, mahjax.rule_based_player, eval_cfg)
-        eval_results[rule_name] = res
+        eval_results[label] = res
         print(
-            f"  [{rule_name:11s}] pt={res['tenhou_pt_mean']:+.2f} ± {res['tenhou_pt_ci95']:.2f} | "
+            f"  [{label:11s}] pt={res['tenhou_pt_mean']:+.2f} ± {res['tenhou_pt_ci95']:.2f} | "
             f"avg_rank={res['avg_rank']:.3f} | 1st={res['rank_1_rate'] * 100:.1f}% 4th={res['rank_4_rate'] * 100:.1f}% | "
             f"hora={res['hora_rate'] * 100:.1f}% deal_in={res['deal_in_rate'] * 100:.1f}% riichi={res['riichi_rate'] * 100:.1f}% meld={res['meld_rate'] * 100:.1f}%",
             flush=True,

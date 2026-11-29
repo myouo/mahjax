@@ -31,7 +31,13 @@ def _exact_shanten_4(hands_b4_34: jnp.ndarray) -> jnp.ndarray:
     """Compute exact 4-player shanten `(B, 4)` in ego order using cached MahJax Shanten lookup."""
     def _one(h: jnp.ndarray) -> jnp.ndarray:
         hi = jnp.clip(jnp.round(h), 0.0, 4.0).astype(jnp.int32)
-        return jnp.where(jnp.sum(hi) >= 13, Shanten.number(hi), Shanten.normal(hi) - 1).astype(jnp.float32)
+        # ``Shanten.number`` recomputes ``Shanten.normal`` (the expensive 4x9
+        # cache gather). Compute it once and take the same min explicitly.
+        normal = Shanten.normal(hi)
+        combined = jnp.minimum(
+            jnp.minimum(normal, Shanten.seven_pairs(hi)), Shanten.thirteen_orphan(hi)
+        ) - 1
+        return jnp.where(jnp.sum(hi) >= 13, combined, normal - 1).astype(jnp.float32)
 
     return jax.vmap(jax.vmap(_one))(hands_b4_34)
 
@@ -204,6 +210,7 @@ class OracleCriticNet(nn.Module):
             attn_heads=self.config.attn_heads,
             se_reduction=4,
             global_hidden_dim=self.config.global_hidden_dim,
+            compute_dtype=self.config.compute_dtype,
         )(
             planes=full_planes,
             cond_vec=cond_vec,
@@ -213,6 +220,8 @@ class OracleCriticNet(nn.Module):
             precomputed_river_feat=stopped_river,
         )
 
+        # Sinkhorn, the tabular head and the dual-horizon heads stay fp32.
+        g_sp = g_sp.astype(jnp.float32)
         tab_dim = int(self.config.tabular_hidden_dim)
         head_dim = int(self.config.head_hidden_dim)
         tab_h = nn.LayerNorm()(nn.gelu(nn.Dense(tab_dim)(cond_vec)))

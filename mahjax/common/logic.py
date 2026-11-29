@@ -240,6 +240,9 @@ def _yaku_lookahead(
     ron_dora_indicators: Optional[Array] = None,
     ron_ura_dora_indicators: Optional[Array] = None,
     use_red_fives: ArrayLike = jnp.bool_(True),
+    *,
+    tsumo_player: Optional[Array] = None,
+    ron_exclude: Optional[Array] = None,
 ) -> Tuple[Array, Array, Array]:
     """
     Judge every player's RON on ``tile`` and TSUMO on ``next_tile``, for the cached
@@ -247,6 +250,12 @@ def _yaku_lookahead(
     ``NEXT_DRAW`` the TSUMO.
     ``ron_(ura_)dora_indicators`` score the RON with other indicators than the TSUMO:
     a robbed added kan is scored before the previous kan's indicator turns over.
+
+    ``tsumo_player`` / ``ron_exclude`` narrow the judge to the four columns that
+    are ever read: the three seats that may ron (everyone but ``ron_exclude``)
+    and the one seat that draws next. The other four player/column pairs used to
+    be judged every step and then never consumed. With both left ``None`` the
+    old full 2*N table is returned.
     """
     ron_state = _replace_state(state, target=jnp.int8(tile))
     if ron_dora_indicators is not None:
@@ -257,24 +266,47 @@ def _yaku_lookahead(
         )
     tsumo_state = _replace_state(state, last_draw=jnp.int8(next_tile))
     num_players = state.constants.NUM_PLAYERS
-    # One batched judge over every (player, column) pair.
-    idx = jnp.arange(num_players * 2)
-    player_idx = idx // 2
-    is_ron_b = idx % 2 == CURRENT_TILE
-
-    hand_b = state.players.hand_with_red[player_idx]
 
     def f(hand, player, is_ron):
         rs = jax.lax.cond(is_ron, lambda: ron_state, lambda: tsumo_state)
         return Yaku.judge(hand, is_ron, player, rs, use_red_fives=use_red_fives)
 
-    yaku, fan, fu = jax.vmap(f)(hand_b, player_idx, is_ron_b)
-    has_yaku = yaku.reshape(num_players, 2, -1).any(axis=-1)
-    return (
-        has_yaku,
-        fan.reshape(num_players, 2).astype(jnp.int32),
-        fu.reshape(num_players, 2).astype(jnp.int32),
+    if tsumo_player is None or ron_exclude is None:
+        # One batched judge over every (player, column) pair.
+        idx = jnp.arange(num_players * 2)
+        player_idx = idx // 2
+        is_ron_b = idx % 2 == CURRENT_TILE
+        hand_b = state.players.hand_with_red[player_idx]
+        yaku, fan, fu = jax.vmap(f)(hand_b, player_idx, is_ron_b)
+        has_yaku = yaku.reshape(num_players, 2, -1).any(axis=-1)
+        return (
+            has_yaku,
+            fan.reshape(num_players, 2).astype(jnp.int32),
+            fu.reshape(num_players, 2).astype(jnp.int32),
+        )
+
+    # Static-capacity four lanes: (N-1) RON seats + the TSUMO seat.
+    ron_players = (ron_exclude + jnp.arange(1, num_players, dtype=jnp.int32)) % num_players
+    lane_players = jnp.concatenate([ron_players, jnp.asarray(tsumo_player, dtype=jnp.int32)[None]])
+    lane_is_ron = jnp.concatenate(
+        [
+            jnp.ones((num_players - 1,), dtype=jnp.bool_),
+            jnp.zeros((1,), dtype=jnp.bool_),
+        ]
     )
+    hand_l = state.players.hand_with_red[lane_players]
+    yaku, fan, fu = jax.vmap(f)(hand_l, lane_players, lane_is_ron)
+    lane_col = jnp.where(lane_is_ron, CURRENT_TILE, NEXT_DRAW).astype(jnp.int32)
+    has_yaku = jnp.zeros((num_players, 2), dtype=jnp.bool_).at[lane_players, lane_col].set(
+        yaku.any(axis=-1)
+    )
+    fan_out = jnp.zeros((num_players, 2), dtype=jnp.int32).at[lane_players, lane_col].set(
+        fan.astype(jnp.int32)
+    )
+    fu_out = jnp.zeros((num_players, 2), dtype=jnp.int32).at[lane_players, lane_col].set(
+        fu.astype(jnp.int32)
+    )
+    return has_yaku, fan_out, fu_out
 
 
 def _promote_next_draw_yaku(state: State, player: Array) -> State:
@@ -480,6 +512,26 @@ def _step(
     return _advance_to_next_decision(state, game_config)
 
 
+def _step_with_prepared(
+    state: State,
+    action: Array,
+    key: PRNGKey,
+    game_config: Optional[GameConfig] = None,
+    round_end: Literal["auto", "confirm"] = "auto",
+) -> Tuple[State, Tuple[Array, Array, Array, Array, Array]]:
+    """``_step`` plus the next-round deal it already computed.
+
+    Every action branch that can end a round needs the same deal, which is a
+    pure function of ``(key, constants, game_config)`` and independent of the
+    mutable state. Returning it lets ``MahjongEnv.step``'s auto transition
+    reuse it instead of shuffling and dealing a second identical wall in the
+    same step (the two deals were bit-identical, so this is a pure saving).
+    """
+    state = _append_action_history(state, action)
+    state, prepared = _apply_action_with_prepared(state, action, key, game_config, round_end)
+    return _advance_to_next_decision(state, game_config), prepared
+
+
 def _apply_action(
     state: State,
     action: Array,
@@ -488,6 +540,18 @@ def _apply_action(
     round_end: Literal["auto", "confirm"] = "auto",
 ) -> State:
     """Compute the state after each kind of action, then pick ``action``'s."""
+    state, _ = _apply_action_with_prepared(state, action, key, game_config, round_end)
+    return state
+
+
+def _apply_action_with_prepared(
+    state: State,
+    action: Array,
+    key: PRNGKey,
+    game_config: Optional[GameConfig] = None,
+    round_end: Literal["auto", "confirm"] = "auto",
+) -> Tuple[State, Tuple[Array, Array, Array, Array, Array]]:
+    """``_apply_action`` and the prepared next-round assets it may consume."""
     discard_state = _discard(state, action, game_config)
     kan_state = _kan(state, action, game_config)
     riichi_state = _riichi(state)
@@ -524,7 +588,7 @@ def _apply_action(
         lambda: special_next_round_state,
         lambda: next_round_state,
     ]
-    return jax.lax.switch(ACTION_KIND[action], branches)
+    return jax.lax.switch(ACTION_KIND[action], branches), prepared_next_round
 
 
 def _advance_to_next_decision(
@@ -751,7 +815,12 @@ def _discard(state: State, tile: Array, game_config: Optional[GameConfig] = None
     state = _set_player_hand(state, c_p, hand_with_red_row)
     next_tile = state.round_state.deck[state.round_state.next_deck_ix]
     has_yaku, fan, fu = _yaku_lookahead(
-        state, tile, next_tile, use_red_fives=config.use_red_fives
+        state,
+        tile,
+        next_tile,
+        use_red_fives=config.use_red_fives,
+        tsumo_player=_next_seat(c_p, state.constants.NUM_PLAYERS),
+        ron_exclude=c_p,
     )
     can_win = jax.vmap(Hand.can_ron, in_axes=(None, 0))(state.players.hand[c_p], TILE_RANGE)
     is_furiten_by_river = jax.vmap(_is_waiting_tile, in_axes=(None, 0))(
@@ -1262,6 +1331,8 @@ def _kan(state: State, action, game_config: Optional[GameConfig] = None):
         face_down.dora_indicators,
         face_down.ura_dora_indicators,
         use_red_fives=config.use_red_fives,
+        tsumo_player=c_p,
+        ron_exclude=c_p,
     )  # The CURRENT_TILE column only matters for a robbed added kan
     state = _replace_state(state,
         has_yaku=has_yaku,
@@ -1576,12 +1647,17 @@ def _riichi(state: State):
     - Generate the legal action for the player after RIICHI
     """
     c_p = state.current_player
-    discard_candidates = jax.vmap(Hand.is_tenpai)(
-        jax.vmap(Hand.sub, in_axes=(None, 0))(
-            state.players.hand_with_red[c_p], jnp.arange(Tile.NUM_TILE_TYPE_WITH_RED)
-        )
+    hand_c_p = state.players.hand_with_red[c_p]
+    # Only a held tile can be declared; a 14-tile hand holds at most 14 distinct
+    # ids. This is the same exactness argument as ``Hand.can_riichi``: every
+    # nonzero count is in the top 14, so the other 20 ``is_tenpai`` scans (each
+    # a 34-way ``can_ron``) are dead work under vmap.
+    top_idx = jnp.argsort(-hand_c_p, stable=True)[:14]
+    discard_candidates = jnp.zeros_like(hand_c_p, dtype=jnp.bool_)
+    discard_candidates = discard_candidates.at[top_idx].set(
+        jax.vmap(lambda i: (hand_c_p[i] != 0) & Hand.is_tenpai(Hand.sub(hand_c_p, i)))(top_idx)
     )
-    legal_action_mask_for_discard = discard_candidates & (state.players.hand_with_red[c_p] > 0)
+    legal_action_mask_for_discard = discard_candidates & (hand_c_p > 0)
     player_mask = state.constants.ZERO_MASK_1D.at[: Tile.NUM_TILE_TYPE_WITH_RED].set(legal_action_mask_for_discard)
     player_mask = player_mask.at[state.round_state.last_draw].set(
         (state.players.hand_with_red[c_p, state.round_state.last_draw] >= 2)
@@ -2104,6 +2180,8 @@ def _start_next_round_or_end_game(
     state: State,
     key: PRNGKey,
     game_config: Optional[GameConfig] = None,
+    *,
+    prepared: Optional[Tuple[Array, Array, Array, Array, Array]] = None,
 ) -> State:
     """``auto`` round_end round transition (no DUMMY sharing).
 
@@ -2111,12 +2189,17 @@ def _start_next_round_or_end_game(
     ``terminated_round`` becomes True (RON / TSUMO / 流局) and the env is not in
     ``single`` mode. Branches into game-end (terminated=True with final score) or
     next-round init state (rewards from the round-end step are preserved).
+
+    ``prepared`` is the deal ``_apply_action_with_prepared`` already built from
+    the same key; the prepare uses only ``(key, constants, game_config)``, so
+    reusing it is bit-identical and avoids a second 136-tile shuffle/deal.
     """
     final_score = _final_score(state)
     will_dealer_continue = _will_dealer_continue(state)
     game_end = _is_game_end(state, will_dealer_continue)
 
-    prepared = _prepare_next_round_assets(state, key, game_config)
+    if prepared is None:
+        prepared = _prepare_next_round_assets(state, key, game_config)
     next_round_state = _init_for_next_round_from_prepared(
         _carry_over(state, will_dealer_continue), prepared, game_config
     )

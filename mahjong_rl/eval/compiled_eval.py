@@ -88,8 +88,10 @@ class CompiledDuplicateEvaluator:
         self.rank_pts_arr = jnp.asarray(raw_rank_points, dtype=jnp.float32)
         self.pt_null = float(np.mean(np.asarray(raw_rank_points, dtype=np.float32)))
         self.pt_spread = float(raw_rank_points[0] - raw_rank_points[3])
-        self.w_default_prior = W_PHOENIX_7D
-        self.is_known = jnp.full((3,), 1.0 if opp_rules_known else 0.0, dtype=jnp.float32)
+        # Host NumPy constants: device arrays closed over a pmap carry a
+        # single-device sharding and conflict with the sharded pmap arguments.
+        self.w_default_prior = np.asarray(W_PHOENIX_7D, dtype=np.float32)
+        self.is_known = np.full((3,), 1.0 if opp_rules_known else 0.0, dtype=np.float32)
 
         self.env = mahjax.make(
             eval_cfg.env_name,

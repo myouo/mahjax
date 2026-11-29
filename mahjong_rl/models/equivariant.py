@@ -36,6 +36,7 @@ from mahjax.common.constants import RED_FIVE_TILE_TYPES
 from mahjax.mahjong_4p.constants import NUM_PLAYERS
 from mahjong_rl.config import ModelConfig
 from mahjong_rl.models.grp import log_sinkhorn_4x4
+from mahjong_rl.models.precision import compute_layer_kwargs, resolve_compute_dtype
 
 NUM_TILES = 34
 NUM_ACTIONS = Action.NUM_ACTION  # 87
@@ -80,6 +81,7 @@ class CausalRiverScatterEncoder(nn.Module):
     """
 
     river_dim: int = 32
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(
@@ -89,23 +91,26 @@ class CausalRiverScatterEncoder(nn.Module):
         river_valid_mask: jnp.ndarray,  # (B, 4, 24) bool
     ) -> jnp.ndarray:
         bsz, n_seats, seq_len, feat_dim = river_tokens.shape
+        kw = compute_layer_kwargs(self.compute_dtype)
+        ln_dtype = resolve_compute_dtype(self.compute_dtype)
         x = river_tokens.astype(jnp.float32).reshape((bsz * n_seats, seq_len, feat_dim))
         tids = river_tile_ids.astype(jnp.int32).reshape((bsz * n_seats, seq_len))
         valid = river_valid_mask.astype(jnp.bool_).reshape((bsz * n_seats, seq_len))
-        valid_f = valid.astype(jnp.float32)[..., None]
+        valid_f = valid.astype(kw["dtype"])[..., None]
 
         # 1. Input projection
-        h0 = nn.gelu(nn.Dense(self.river_dim)(x)) * valid_f
+        h0 = nn.gelu(nn.Dense(self.river_dim, **kw)(x)) * valid_f
 
         # 2. Global dilated causal temporal convolutions (dilations 1, 2, 4)
         h = h0
         for dilation in (1, 2, 4):
-            res = nn.LayerNorm()(h)
+            res = nn.LayerNorm(dtype=ln_dtype)(h)
             res = nn.Conv(
                 features=self.river_dim,
                 kernel_size=(3,),
                 kernel_dilation=(dilation,),
                 padding="CAUSAL",
+                **kw,
             )(res)
             h = (h + nn.gelu(res)) * valid_f
 
@@ -115,15 +120,16 @@ class CausalRiverScatterEncoder(nn.Module):
             kernel_size=(3,),
             padding="CAUSAL",
             name="shared_per_suit_causal_conv",
+            **kw,
         )
         suit_accum = jnp.zeros_like(h0)
         for suit_idx in range(3):
-            s_mask = (valid & (tids >= suit_idx * 9) & (tids < (suit_idx + 1) * 9)).astype(jnp.float32)[..., None]
+            s_mask = (valid & (tids >= suit_idx * 9) & (tids < (suit_idx + 1) * 9)).astype(kw["dtype"])[..., None]
             s_out = nn.gelu(suit_conv(h0 * s_mask)) * s_mask
             suit_accum = suit_accum + s_out
 
         # Fuse global + per-suit causal representations
-        fused = nn.LayerNorm()(h + suit_accum) * valid_f  # (B*4, 24, D)
+        fused = nn.LayerNorm(dtype=ln_dtype)(h + suit_accum) * valid_f  # (B*4, 24, D)
 
         # 4. Safe scatter onto 34 tile positions per seat
         scattered = jax.vmap(_scatter_river_to_34)(fused, tids, valid)  # (B*4, 34, D)
@@ -142,15 +148,18 @@ class SuitBlockedResBlock(nn.Module):
 
     channels: int = 128
     se_reduction: int = 4
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, x: jnp.ndarray, cond_emb: jnp.ndarray) -> jnp.ndarray:
         # x: (B, 34, C), cond_emb: (B, G)
         bsz = x.shape[0]
-        h = nn.LayerNorm()(x)
+        kw = compute_layer_kwargs(self.compute_dtype)
+        ln_dtype = resolve_compute_dtype(self.compute_dtype)
+        h = nn.LayerNorm(dtype=ln_dtype)(x)
 
         # FiLM conditioning (broadcast uniformly across all 34 tiles -> permutation-invariant!)
-        film = nn.Dense(2 * self.channels)(cond_emb)
+        film = nn.Dense(2 * self.channels, **kw)(cond_emb)
         gamma, beta = jnp.split(film, 2, axis=-1)
         h = h * (1.0 + gamma[:, None, :]) + beta[:, None, :]
         h = nn.gelu(h)
@@ -160,11 +169,11 @@ class SuitBlockedResBlock(nn.Module):
         honors = h[:, 27:34, :]
 
         # First conv: batched across the 3 suits for exact weight sharing & GPU efficiency
-        conv1 = nn.Conv(features=self.channels, kernel_size=(3,), padding="SAME", name="suit_conv1")
+        conv1 = nn.Conv(features=self.channels, kernel_size=(3,), padding="SAME", name="suit_conv1", **kw)
         suits_c1 = conv1(suits.reshape((bsz * 3, 9, self.channels))).reshape((bsz, 3, 9, self.channels))
 
         # Cross-Suit Position-Aligned Sanshoku Coupling (symmetric across the 2 other suits!)
-        cross_proj = nn.Dense(self.channels, name="sanshoku_cross_proj")
+        cross_proj = nn.Dense(self.channels, name="sanshoku_cross_proj", **kw)
         m_in, p_in, s_in = suits[:, 0], suits[:, 1], suits[:, 2]
         m_other = 0.5 * (p_in + s_in)
         p_other = 0.5 * (m_in + s_in)
@@ -172,23 +181,23 @@ class SuitBlockedResBlock(nn.Module):
         other_stacked = jnp.stack([m_other, p_other, s_other], axis=1)  # (B, 3, 9, C)
         suits_h = suits_c1 + cross_proj(other_stacked)
 
-        honors_h = nn.Dense(self.channels, name="honor_proj1")(honors)
+        honors_h = nn.Dense(self.channels, name="honor_proj1", **kw)(honors)
 
         h2 = jnp.concatenate([suits_h.reshape((bsz, 27, self.channels)), honors_h], axis=1)
-        h2 = nn.gelu(nn.LayerNorm()(h2))
+        h2 = nn.gelu(nn.LayerNorm(dtype=ln_dtype)(h2))
 
         # Second shared conv / honor projection
         suits2 = h2[:, :27, :].reshape((bsz * 3, 9, self.channels))
-        suits_out = nn.Conv(features=self.channels, kernel_size=(3,), padding="SAME", name="suit_conv2")(suits2)
+        suits_out = nn.Conv(features=self.channels, kernel_size=(3,), padding="SAME", name="suit_conv2", **kw)(suits2)
         suits_out = suits_out.reshape((bsz, 27, self.channels))
-        honors_out = nn.Dense(self.channels, name="honor_proj2")(h2[:, 27:34, :])
+        honors_out = nn.Dense(self.channels, name="honor_proj2", **kw)(h2[:, 27:34, :])
         out = jnp.concatenate([suits_out, honors_out], axis=1)
 
         # Squeeze-and-Excitation (global mean over 34 tiles is strictly permutation-invariant)
         se_hidden = max(self.channels // self.se_reduction, 16)
         se = jnp.mean(out, axis=1)
-        se = nn.gelu(nn.Dense(se_hidden)(se))
-        se = jax.nn.sigmoid(nn.Dense(self.channels)(se))
+        se = nn.gelu(nn.Dense(se_hidden, **kw)(se))
+        se = jax.nn.sigmoid(nn.Dense(self.channels, **kw)(se))
         out = out * se[:, None, :]
 
         return x + out
@@ -199,9 +208,12 @@ class EquivariantTileAttention(nn.Module):
 
     channels: int = 128
     num_heads: int = 4
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+        kw = compute_layer_kwargs(self.compute_dtype)
+        ln_dtype = resolve_compute_dtype(self.compute_dtype)
         # Shared rank embeddings (9, C) tiled identically across m/p/s
         pos_rank = self.param("pos_rank", nn.initializers.normal(stddev=0.02), (9, self.channels))
         # Distinct wind embeddings (4, C) for E/S/W/N ([27:31])
@@ -216,22 +228,25 @@ class EquivariantTileAttention(nn.Module):
                 jnp.tile(pos_sangen, (3, 1)),  # 3 dragons (identical!)
             ],
             axis=0,
-        )  # (34, C)
+        ).astype(kw["dtype"])  # (34, C); params stay fp32, the add stays in compute dtype
 
-        h = nn.LayerNorm()(x + pos_emb[None, :, :])
+        h = nn.LayerNorm(dtype=ln_dtype)(x + pos_emb[None, :, :])
         attn_out = nn.MultiHeadDotProductAttention(
             num_heads=self.num_heads,
             qkv_features=self.channels,
             out_features=self.channels,
             deterministic=True,
+            dtype=kw["dtype"],
+            param_dtype=jnp.float32,
+            force_fp32_for_softmax=True,
         )(h, h)
         x = x + attn_out
 
         # Pointwise FFN (shared across all 34 tiles)
-        ff = nn.LayerNorm()(x)
-        ff = nn.Dense(self.channels * 2)(ff)
+        ff = nn.LayerNorm(dtype=ln_dtype)(x)
+        ff = nn.Dense(self.channels * 2, **kw)(ff)
         ff = nn.gelu(ff)
-        ff = nn.Dense(self.channels)(ff)
+        ff = nn.Dense(self.channels, **kw)(ff)
         return x + ff
 
 
@@ -244,6 +259,7 @@ class EquivariantMahjongBackbone(nn.Module):
     attn_heads: int = 4
     se_reduction: int = 4
     global_hidden_dim: int = 128
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(
@@ -255,36 +271,44 @@ class EquivariantMahjongBackbone(nn.Module):
         river_valid_mask: Optional[jnp.ndarray] = None,   # (B, 4, 24)
         precomputed_river_feat: Optional[jnp.ndarray] = None,  # (B, 34, 4*D_r) for Oracle reuse!
     ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        kw = compute_layer_kwargs(self.compute_dtype)
+        ln_dtype = resolve_compute_dtype(self.compute_dtype)
         if precomputed_river_feat is not None:
             river_feat = precomputed_river_feat.astype(jnp.float32)
         else:
             assert river_tokens is not None and river_tile_ids is not None and river_valid_mask is not None
-            river_feat = CausalRiverScatterEncoder(river_dim=self.river_dim)(
-                river_tokens, river_tile_ids, river_valid_mask
-            )
+            river_feat = CausalRiverScatterEncoder(
+                river_dim=self.river_dim, compute_dtype=self.compute_dtype
+            )(river_tokens, river_tile_ids, river_valid_mask)
 
         # Planes: (B, P, 34) -> (B, 34, P)
         planes_t = jnp.transpose(planes.astype(jnp.float32), (0, 2, 1))
         spatial_in = jnp.concatenate([planes_t, river_feat], axis=-1)  # (B, 34, P + 4*D_r)
 
-        cond_emb = nn.gelu(nn.Dense(self.global_hidden_dim)(cond_vec.astype(jnp.float32)))
-        cond_emb = nn.LayerNorm()(cond_emb)
+        cond_emb = nn.gelu(nn.Dense(self.global_hidden_dim, **kw)(cond_vec.astype(jnp.float32)))
+        cond_emb = nn.LayerNorm(dtype=ln_dtype)(cond_emb)
 
-        x = nn.Dense(self.channels)(spatial_in)
-        x = nn.gelu(nn.LayerNorm()(x))
+        x = nn.Dense(self.channels, **kw)(spatial_in)
+        x = nn.gelu(nn.LayerNorm(dtype=ln_dtype)(x))
 
         for _ in range(self.num_blocks):
-            x = SuitBlockedResBlock(channels=self.channels, se_reduction=self.se_reduction)(x, cond_emb)
+            x = SuitBlockedResBlock(
+                channels=self.channels,
+                se_reduction=self.se_reduction,
+                compute_dtype=self.compute_dtype,
+            )(x, cond_emb)
 
-        x = EquivariantTileAttention(channels=self.channels, num_heads=self.attn_heads)(x)
-        x = nn.LayerNorm()(x)
+        x = EquivariantTileAttention(
+            channels=self.channels, num_heads=self.attn_heads, compute_dtype=self.compute_dtype
+        )(x)
+        x = nn.LayerNorm(dtype=ln_dtype)(x)
 
         # Permutation-invariant global readout (mean + max + cond_emb)
         pool_mean = jnp.mean(x, axis=1)
         pool_max = jnp.max(x, axis=1)
         g = jnp.concatenate([pool_mean, pool_max, cond_emb], axis=-1)
-        g = nn.gelu(nn.Dense(self.global_hidden_dim)(g))
-        g = nn.LayerNorm()(g)
+        g = nn.gelu(nn.Dense(self.global_hidden_dim, **kw)(g))
+        g = nn.LayerNorm(dtype=ln_dtype)(g)
         return x, g, river_feat
 
 
@@ -339,6 +363,10 @@ class TileAlignedPolicyHead(nn.Module):
         target_is_red: jnp.ndarray,   # (B,) bool/float
     ) -> jnp.ndarray:
         bsz = x_34.shape[0]
+        # The policy head stays fp32 (logits feed PPO/BC-KL) even when the trunk
+        # runs in bf16; this is a small layer, so the cast is cheap.
+        x_34 = x_34.astype(jnp.float32)
+        g = g.astype(jnp.float32)
         g_tile = jnp.broadcast_to(g[:, None, :], (bsz, NUM_TILES, g.shape[-1]))
         xg = jnp.concatenate([x_34, g_tile], axis=-1)  # (B, 34, C + G)
 
@@ -469,6 +497,7 @@ class SovereignPolicyNet(nn.Module):
             attn_heads=self.config.attn_heads,
             se_reduction=self.config.se_reduction,
             global_hidden_dim=self.config.global_hidden_dim,
+            compute_dtype=self.config.compute_dtype,
         )(
             planes=spatial_planes,
             cond_vec=cond_vec,
@@ -497,7 +526,7 @@ class SovereignPolicyNet(nn.Module):
         v_me = None
         if return_aux:
             h_v = nn.gelu(
-                nn.Dense(self.config.value_hidden_dim, name="rank_value_hidden")(g)
+                nn.Dense(self.config.value_hidden_dim, name="rank_value_hidden")(g.astype(jnp.float32))
             )
             rank_logits_ego = nn.Dense(
                 NUM_PLAYERS * NUM_PLAYERS, name="rank_head"
@@ -563,6 +592,7 @@ def apply_rank_head(
     scalar `v_me = P[..., 0, :] · w_ego` for the acting player.
     """
     head = target_head_params
+    g = g.astype(jnp.float32)
     h = jax.nn.gelu(
         jnp.dot(g, head["rank_value_hidden"]["kernel"]) + head["rank_value_hidden"]["bias"]
     )

@@ -133,6 +133,7 @@ def calculate_dual_rate_simplex_td_lambda(
                 truncated_seq,
             ),
             reverse=True,
+            unroll=1,
         )
         return targets
 
@@ -194,6 +195,7 @@ def compute_round_outcome_targets(
             init_carry,
             (sc_c, sc_p, rend, dn, win_abs, cp_seq),
             reverse=True,
+            unroll=1,
         )
         return w_ego, d_ego, valid
 
@@ -341,6 +343,7 @@ def calculate_turn_based_gae(
             init_carry,
             (ep_rewards, ep_values, ep_dones, ep_players),
             reverse=True,
+            unroll=1,
         )
         return adv, targets, valid_mask
 

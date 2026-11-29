@@ -9,13 +9,12 @@ weight-space mode collapse and with ZERO extra deployment latency!
 
 from __future__ import annotations
 
-from pathlib import Path
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import optax
 
 from mahjong_rl.algo.sovereign_v6 import (
@@ -24,6 +23,8 @@ from mahjong_rl.algo.sovereign_v6 import (
     masked_categorical_probs,
     masked_kl_divergence,
     masked_mean,
+    replicate_for_pmap,
+    shard_for_pmap,
 )
 from mahjong_rl.config import ModelConfig
 from mahjong_rl.data.shard_loader import ShardBatchLoader
@@ -65,14 +66,27 @@ def distill_sdtap(
     )
     opt_state = optimizer.init(params_deploy)
 
-    @jax.jit
-    def distill_step(p_student, o_state, batch):
+    n_devices = jax.local_device_count()
+    if n_devices > 1 and batch_size % n_devices != 0:
+        raise ValueError(
+            f"SD-TAP batch_size={batch_size} must be divisible by the {n_devices} local devices"
+        )
+    use_pmap = n_devices > 1
+    per_dev = batch_size // n_devices if use_pmap else batch_size
+    # Frozen inputs are explicit pmap arguments, not closed-over constants:
+    # a constant left on device 0 is incompatible with the sharded pmap inputs
+    # on v5e/T4 and fails at trace time.
+    belief_ema_exec = replicate_for_pmap(belief_ema_params, n_devices) if use_pmap else belief_ema_params
+    grp_base_exec = replicate_for_pmap(grp_base_params, n_devices) if use_pmap else grp_base_params
+    stacked_snaps_exec = replicate_for_pmap(stacked_snaps, n_devices) if use_pmap else stacked_snaps
+
+    def _distill_step_body(p_student, o_state, batch, belief_p, grp_p, snaps, *, sync: bool):
         w_me, (du_ron_3opp, du_ron_87, du_agari_3, du_ryu, call_threat) = _compute_batch_trinity(
             belief_model,
-            jax.lax.stop_gradient(belief_ema_params),
+            jax.lax.stop_gradient(belief_p),
             belief_t_cal,
             grp_model,
-            jax.lax.stop_gradient(grp_base_params),
+            jax.lax.stop_gradient(grp_p),
             batch,
             rng_key=None,
             utility_dropout=0.0,
@@ -104,7 +118,7 @@ def distill_sdtap(
             lg = model.apply(p_snap, **pol_in)
             return masked_categorical_probs(lg, mask)
 
-        snap_probs = jax.vmap(eval_one_snap)(stacked_snaps)  # (K, B, 87)
+        snap_probs = jax.vmap(eval_one_snap)(snaps)  # (K, B, 87)
         p_ens = jax.lax.stop_gradient(jnp.mean(snap_probs, axis=0))
         p_ens = jnp.where(mask, jnp.maximum(p_ens, 1e-12), 0.0)
         p_ens = p_ens / jnp.maximum(jnp.sum(p_ens, axis=-1, keepdims=True), 1e-12)
@@ -118,9 +132,35 @@ def distill_sdtap(
             return loss, {"sdtap_kl": loss}
 
         (_, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(p_student)
+        if sync:
+            grads = jax.lax.pmean(grads, axis_name="devices")
         updates, o_state = optimizer.update(grads, o_state, p_student)
         p_student = optax.apply_updates(p_student, updates)
+        if sync:
+            metrics = jax.lax.pmean(metrics, axis_name="devices")
         return p_student, o_state, metrics
+
+    # Student params/opt and the batch are consumed; the frozen belief/GRP
+    # parameters and the snapshot stack are reused for every minibatch and must
+    # not be donated.
+    distill_step = (
+        jax.pmap(
+            lambda p, o, b, bp, gp, sn: _distill_step_body(
+                p, o, b, bp, gp, sn, sync=True
+            ),
+            axis_name="devices",
+            donate_argnums=(0, 1),
+        )
+        if use_pmap
+        else jax.jit(
+            lambda p, o, b, bp, gp, sn: _distill_step_body(
+                p, o, b, bp, gp, sn, sync=False
+            ),
+            donate_argnums=(0, 1),
+        )
+    )
+    params_exec = replicate_for_pmap(params_deploy, n_devices) if use_pmap else params_deploy
+    opt_state_exec = replicate_for_pmap(opt_state, n_devices) if use_pmap else opt_state
 
     req_keys = (
         "planes",
@@ -166,8 +206,23 @@ def distill_sdtap(
         n_steps = 0
         for batch_np in loader:
             batch = {k: jnp.asarray(batch_np[k]) for k in req_keys}
-            params_deploy, opt_state, metrics = distill_step(params_deploy, opt_state, batch)
-            kl_acc = kl_acc + metrics["sdtap_kl"]
+            if use_pmap:
+                batch = {
+                    k: shard_for_pmap(
+                        v.reshape((n_devices, per_dev) + v.shape[1:]), n_devices
+                    )
+                    for k, v in batch.items()
+                }
+            params_exec, opt_state_exec, metrics = distill_step(
+                params_exec,
+                opt_state_exec,
+                batch,
+                belief_ema_exec,
+                grp_base_exec,
+                stacked_snaps_exec,
+            )
+            kl_step = metrics["sdtap_kl"][0] if use_pmap else metrics["sdtap_kl"]
+            kl_acc = kl_acc + kl_step
             n_steps += 1
         mean_kl = float(jax.device_get(kl_acc)) / max(n_steps, 1)
         history.append({"epoch": float(epoch), "sdtap_kl": mean_kl})
@@ -178,4 +233,8 @@ def distill_sdtap(
                 flush=True,
             )
 
+    if use_pmap:
+        params_deploy = jax.tree_util.tree_map(lambda x: x[0], params_exec)
+    else:
+        params_deploy = params_exec
     return model, params_deploy, history

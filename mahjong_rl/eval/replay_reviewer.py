@@ -1138,6 +1138,7 @@ def review_replay(
             jnp.asarray(pr.honba),
             jnp.asarray(pr.kyotaku),
             jnp.asarray(pr.dealer),
+            jnp.asarray(pr.init_wind),
             jnp.asarray(pr.scores),
             round_limit=7,
         )

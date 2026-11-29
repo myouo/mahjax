@@ -47,7 +47,7 @@ def log_sinkhorn_4x4(logits_4x4: jnp.ndarray, num_iters: int = 50) -> jnp.ndarra
         lp = lp - jax.nn.logsumexp(lp, axis=-2, keepdims=True)
         return lp, None
 
-    log_p, _ = jax.lax.scan(_sinkhorn_step, log_p, None, length=int(num_iters))
+    log_p, _ = jax.lax.scan(_sinkhorn_step, log_p, None, length=int(num_iters), unroll=1)
     # Final row normalization ensures exact simplex per player
     log_p = log_p - jax.nn.logsumexp(log_p, axis=-1, keepdims=True)
     return jnp.exp(log_p)

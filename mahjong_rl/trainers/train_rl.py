@@ -19,6 +19,7 @@ import pickle
 import time
 from collections import deque
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
@@ -85,6 +86,7 @@ from mahjong_rl.models.equivariant import (
 )
 from mahjong_rl.models.grp import GRP_FEATURE_DIM, GRPNet, encode_grp_features
 from mahjong_rl.models.oracle import OracleCriticNet
+from mahjong_rl.models.precision import assert_fp32_params
 from mahjong_rl.trainers.checkpoint import has_rank_head, upgrade_policy_params
 from mahjong_rl.trainers.train_bc import init_policy_params
 from mahjong_rl.trainers.train_belief import _init_belief_params
@@ -144,6 +146,29 @@ def _clone_host_params(params: Any) -> Any:
 _PROFILE = os.environ.get("MAHJAX_PROFILE", "0") == "1"
 
 
+def _acc_minibatch_metrics(
+    sums: Dict[str, Any],
+    counts: Dict[str, int],
+    finite: Any,
+    metrics: Dict[str, Any],
+) -> tuple[Dict[str, Any], Dict[str, int], Any]:
+    """Accumulate a minibatch's scalar metrics on device.
+
+    Reading each scalar back with ``float()`` after every minibatch costs one
+    host sync per leaf (27-28 leaves x 12-32 minibatches per update). Summing
+    the (already device-resident) scalars keeps the whole update asynchronous
+    and moves a single transfer to the end.
+    """
+    for key, value in metrics.items():
+        sums[key] = value if key not in sums else sums[key] + value
+        counts[key] = counts.get(key, 0) + 1
+    if "finite_grads" in metrics:
+        finite = finite & (metrics["finite_grads"] > 0.5)
+    if "ora_finite_grads" in metrics:
+        finite = finite & (metrics["ora_finite_grads"] > 0.5)
+    return sums, counts, finite
+
+
 def _prof_mark(marks: Optional[Dict[str, float]], name: str, t0: float) -> float:
     """Opt-in coarse update-phase timer; set `MAHJAX_PROFILE=1` to populate it."""
     if marks is None:
@@ -153,15 +178,58 @@ def _prof_mark(marks: Optional[Dict[str, float]], name: str, t0: float) -> float
     return t1
 
 
-def _validate_resume_shapes(name: str, expected: Any, loaded: Any, resume_path: Any) -> None:
-    exp_shapes = [tuple(np.asarray(x).shape) for x in jax.tree_util.tree_leaves(expected)]
-    got_shapes = [tuple(np.asarray(x).shape) for x in jax.tree_util.tree_leaves(loaded)]
-    if exp_shapes != got_shapes:
+def _validate_resume_shapes(
+    name: str,
+    expected: Any,
+    loaded: Any,
+    resume_path: Any,
+    *,
+    require_fp32: bool = False,
+) -> None:
+    _validate_resume_tree(name, expected, loaded, resume_path, require_fp32=require_fp32)
+
+
+def _validate_resume_tree(
+    name: str,
+    expected: Any,
+    loaded: Any,
+    resume_path: Any,
+    *,
+    require_fp32: bool = False,
+) -> None:
+    """Validate a resume payload against the freshly initialized template.
+
+    Shape-only checks let a checkpoint from a different compute dtype, a
+    different optimizer chain, or a missing target head load silently; the
+    mismatch then surfaces hundreds of XLA compile-seconds later. Compare the
+    PyTree structure, every leaf shape and every leaf dtype up front, and
+    require float32 weights for the parameter trees.
+    """
+    exp_struct = jax.tree_util.tree_structure(expected)
+    got_struct = jax.tree_util.tree_structure(loaded)
+    if exp_struct != got_struct:
         raise ValueError(
-            f"Incompatible {name} checkpoint shapes in {resume_path} "
-            f"(expected {len(exp_shapes)} leaves e.g. {exp_shapes[:2]}, got {len(got_shapes)} e.g. {got_shapes[:2]}). "
-            "Remove stale rl_resume_state.pkl or set FORCE_RETRAIN_RL=True to start cleanly."
+            f"Incompatible {name} checkpoint shapes in {resume_path}: the resume payload "
+            "does not match the current model/optimizer tree. Remove stale rl_resume_state.pkl "
+            "or set FORCE_RETRAIN_RL=True to start cleanly."
         )
+    for i, (exp, got) in enumerate(zip(jax.tree_util.tree_leaves(expected), jax.tree_util.tree_leaves(loaded))):
+        exp_arr = jnp.asarray(exp)
+        got_arr = jnp.asarray(got)
+        if exp_arr.shape != got_arr.shape:
+            raise ValueError(
+                f"Incompatible {name} checkpoint shapes in {resume_path}: leaf {i} "
+                f"expected {exp_arr.shape}, got {got_arr.shape}. Remove stale rl_resume_state.pkl "
+                "or set FORCE_RETRAIN_RL=True to start cleanly."
+            )
+        if exp_arr.dtype != got_arr.dtype:
+            raise ValueError(
+                f"Incompatible {name} checkpoint dtypes in {resume_path}: leaf {i} "
+                f"expected {exp_arr.dtype}, got {got_arr.dtype}. Old bf16/fp16 checkpoints are "
+                "not loadable into the fp32 master-weight tree."
+            )
+    if require_fp32:
+        assert_fp32_params(loaded, label=f"{name} checkpoint in {resume_path}")
 
 
 def _atomic_save_pickle(path: Path | str, payload: Any) -> Path:
@@ -192,6 +260,7 @@ def _desync_hanchan_envs(
     rng_key: jax.Array,
     num_envs: int,
     round_mode: str,
+    reset_mode: str = "gated",
 ) -> Any:
     """Stagger parallel hanchan environments across East-1..South-4 so every rollout covers all rounds."""
     if round_mode not in ("east", "half") or int(num_envs) < 4:
@@ -203,28 +272,68 @@ def _desync_hanchan_envs(
         keys = jax.random.split(k_sub, int(num_envs))
         active = step_idx < targets
 
-        def _one(st, is_act, k):
+        def _one(st, k):
             ka, ks, kr = jax.random.split(k, 3)
             clean = clean_auto_reset_state(st)
             act = mahjax.rule_based_player(clean, ka)
             raw_next = env.step(clean, act, ks)
             done = raw_next.terminated | raw_next.truncated
-            next_st = jax.lax.cond(done, lambda: env.init(kr), lambda: raw_next)
-            return jax.tree_util.tree_map(lambda o, n: jnp.where(is_act, n, o), st, next_st)
+            return raw_next, done, kr
 
-        return jax.vmap(_one)(st_b, active, keys)
+        raw_b, done_b, reset_keys_b = jax.vmap(_one)(st_b, keys)
+        # Only active finished lanes are re-dealt; inactive lanes are frozen
+        # exactly as the old per-lane where did.
+        reset_b = _batch_auto_reset(env, raw_b, done_b & active, reset_keys_b, mode=reset_mode)
+        return jax.tree_util.tree_map(lambda new, old: _select_lanes(active, new, old), reset_b, st_b)
 
-    @jax.jit
+    @jax.jit(donate_argnums=(0,))
     def _run(init_st_b, k0):
         def scan_fn(carry, step_idx):
             st_b, r = carry
             r, k_sub = jax.random.split(r)
             return (_advance_batch(st_b, step_idx, k_sub), r), None
 
-        (final_st, _), _ = jax.lax.scan(scan_fn, (init_st_b, k0), jnp.arange(max_stagger, dtype=jnp.int32))
+        (final_st, _), _ = jax.lax.scan(scan_fn, (init_st_b, k0), jnp.arange(max_stagger, dtype=jnp.int32), unroll=1)
         return final_st
 
     return _run(env_state, rng_key)
+
+
+def _select_lanes(mask, new, old):
+    """Select ``new`` where ``mask`` is true, ``old`` elsewhere.
+
+    Leaves without a leading env axis (static scalars) are left untouched.
+    """
+    if not hasattr(old, "ndim") or old.ndim == 0 or old.shape[0] != mask.shape[0]:
+        return old
+    return jnp.where(mask.reshape((mask.shape[0],) + (1,) * (old.ndim - 1)), new, old)
+
+
+def _mask_batch_reset(done, fresh, raw):
+    """Select ``fresh`` on the lanes where ``done`` is true, ``raw`` elsewhere."""
+    return jax.tree_util.tree_map(lambda new, old: _select_lanes(done, new, old), fresh, raw)
+
+
+def _batch_auto_reset(env, state, done, keys, mode: str = "gated"):
+    """Reset only the finished lanes, once per batch.
+
+    ``mode="gated"`` (default) wraps the batch deal in a scalar ``jnp.any(done)``
+    cond: a scalar predicate keeps this a real branch, while a per-lane
+    predicate is lowered to select under vmap and copies every cond operand
+    (including the 22 MiB ``Yaku.CACHE``) once per lane; that was the 20cf8ff
+    regression. ``mode="select"`` computes the deal unconditionally and selects:
+    it is the A/B fallback for TPU, where a large cond branch may hurt
+    pipelining. Both modes are bit-identical.
+    """
+    if mode == "select":
+        return _mask_batch_reset(done, jax.vmap(env.init)(keys), state)
+    if mode != "gated":
+        raise ValueError(f"reset mode must be 'gated' or 'select', got {mode!r}")
+
+    def _do_reset(_):
+        return _mask_batch_reset(done, jax.vmap(env.init)(keys), state)
+
+    return jax.lax.cond(jnp.any(done), _do_reset, lambda _: state, operand=None)
 
 
 def train_rl_v6(  # noqa: C901
@@ -236,12 +345,14 @@ def train_rl_v6(  # noqa: C901
     grp_params_init: Optional[Any] = None,
     enable_self_healing: bool = True,
     multi_gpu: bool = True,
+    reset_mode: str = "gated",
     verbose: bool = True,
     log_every: int = 5,
     resume_path: Optional[Path | str] = None,
     checkpoint_path: Optional[Path | str] = None,
     checkpoint_every: int = 50,
     on_checkpoint: Optional[Callable[[int, Path], None]] = None,
+    on_checkpoint_state: Optional[Callable[[int, Dict[str, Any]], None]] = None,
     opponent_pool: Optional[List[Any]] = None,
     opponent_meta: Optional[np.ndarray] = None,
 ) -> V6RLResult:
@@ -251,10 +362,39 @@ def train_rl_v6(  # noqa: C901
     `resume_path` + periodic atomic `checkpoint_path` (preserving all 3 AdamW
     optimizer states, PFSP pool, outer R-NaD snapshots, Running-RMS, and BC anchor).
     """
+    if reset_mode not in ("gated", "select"):
+        raise ValueError(f"reset_mode must be 'gated' or 'select', got {reset_mode!r}")
     n_devices = jax.local_device_count() if multi_gpu else 1
-    use_pmap = n_devices > 1 and (cfg.num_envs % n_devices == 0) and (cfg.minibatch_size % n_devices == 0)
+    # Never fall back to single-device jit silently: that would leave 7 of the 8
+    # TPU v5e chips idle while the run still reports success. The per-device
+    # batch split is static, so a non-divisible size is a configuration error.
+    if n_devices > 1:
+        if cfg.num_envs % n_devices != 0:
+            raise ValueError(
+                f"num_envs={cfg.num_envs} must be divisible by the {n_devices} local devices "
+                "(set --num-envs to a multiple of the device count, or --no-multi-gpu to run "
+                "on one device deliberately)."
+            )
+        if cfg.minibatch_size % n_devices != 0:
+            raise ValueError(
+                f"minibatch_size={cfg.minibatch_size} must be divisible by the {n_devices} local devices "
+                "(set --minibatch-size to a multiple of the device count, or --no-multi-gpu)."
+            )
+    use_pmap = n_devices > 1
+    if use_pmap and (cfg.minibatch_size // n_devices) < 128 and verbose:
+        print(
+            f"[RL WARNING] per-device minibatch={cfg.minibatch_size // n_devices} < 128; "
+            "the TPU MXU is underutilized. Raise --minibatch-size (or the notebook RL_MINIBATCH_SIZE).",
+            flush=True,
+        )
     envs_per_dev = cfg.num_envs // n_devices if use_pmap else cfg.num_envs
     use_public = bool(cfg.rnad.use_public_value)
+    # Under bf16 compute the backbones cast their first input to bf16 anyway;
+    # storing the 53x34 + 26x34 observation planes in bf16 is therefore exact
+    # for the forward pass and saves ~5.4 KB of every trajectory transition.
+    # Keep fp32 storage under the default fp32 path (GPU tests/checkpoints).
+    bf16_store = str(cfg.model.compute_dtype).lower() in ("bfloat16", "bf16")
+    plane_store_dtype = jnp.bfloat16 if bf16_store else jnp.float32
 
     def _rep(tree: Any) -> Any:
         return replicate_for_pmap(tree, n_devices) if use_pmap else tree
@@ -267,6 +407,7 @@ def train_rl_v6(  # noqa: C901
         round_mode=cfg.round_mode,
         observe_type="dict",
         round_end="auto",
+        auto_skip_forced=bool(cfg.auto_skip_forced),
     )
 
     policy_net = SovereignPolicyNet(config=cfg.model)
@@ -331,39 +472,48 @@ def train_rl_v6(  # noqa: C901
     history: List[Dict[str, float]] = []
     steps_since_outer_reset = 0
     healer = SelfHealingManager(cfg=cfg.rnad)
+    # Device-native rollback snapshots remove the per-update D2H bubble on TPU
+    # (the real training target). On a 6 GB debug GPU, keeping three ~30 MB
+    # copies resident can tip CUDA-graph instantiation into OOM, so keep the
+    # historical host copies there.
+    snapshot_to_host = jax.default_backend() != "tpu"
 
     if resume_state is not None:
         loaded_pi = resume_state.get("params_pi", resume_state.get("policy_params"))
         if loaded_pi is not None:
-            _validate_resume_shapes("Policy", params_pi, loaded_pi, resume_path)
+            _validate_resume_shapes("Policy", params_pi, loaded_pi, resume_path, require_fp32=True)
             params_pi = jax.device_put(loaded_pi)
         if "params_bc" in resume_state:
-            _validate_resume_shapes("BC anchor", params_bc, resume_state["params_bc"], resume_path)
+            _validate_resume_shapes("BC anchor", params_bc, resume_state["params_bc"], resume_path, require_fp32=True)
             params_bc = jax.device_put(resume_state["params_bc"])
         if "params_rho_base" in resume_state:
-            _validate_resume_shapes("R-NaD rho_base", params_rho_base, resume_state["params_rho_base"], resume_path)
+            _validate_resume_shapes("R-NaD rho_base", params_rho_base, resume_state["params_rho_base"], resume_path, require_fp32=True)
             params_rho_base = jax.device_put(resume_state["params_rho_base"])
         else:
             params_rho_base = _clone_params(params_pi)
         loaded_ora = resume_state.get("params_oracle", resume_state.get("oracle_params"))
         if loaded_ora is not None:
-            _validate_resume_shapes("Oracle", params_oracle, loaded_ora, resume_path)
+            _validate_resume_shapes("Oracle", params_oracle, loaded_ora, resume_path, require_fp32=True)
             params_oracle = jax.device_put(loaded_ora)
         loaded_b_fast = resume_state.get("params_b_fast", resume_state.get("belief_ema_params"))
         if loaded_b_fast is not None:
-            _validate_resume_shapes("Belief fast", params_b_fast, loaded_b_fast, resume_path)
+            _validate_resume_shapes("Belief fast", params_b_fast, loaded_b_fast, resume_path, require_fp32=True)
             params_b_fast = jax.device_put(loaded_b_fast)
         loaded_b_ema = resume_state.get("params_b_ema", resume_state.get("belief_ema_params"))
         if loaded_b_ema is not None:
-            _validate_resume_shapes("Belief EMA", params_b_ema, loaded_b_ema, resume_path)
+            _validate_resume_shapes("Belief EMA", params_b_ema, loaded_b_ema, resume_path, require_fp32=True)
             params_b_ema = jax.device_put(loaded_b_ema)
         if "opt_pi" in resume_state:
+            _validate_resume_tree("Policy optimizer", opt_pi, resume_state["opt_pi"], resume_path)
             opt_pi = jax.device_put(resume_state["opt_pi"])
         if "opt_oracle" in resume_state:
+            _validate_resume_tree("Oracle optimizer", opt_oracle, resume_state["opt_oracle"], resume_path)
             opt_oracle = jax.device_put(resume_state["opt_oracle"])
         if "opt_belief" in resume_state:
+            _validate_resume_tree("Belief optimizer", opt_belief, resume_state["opt_belief"], resume_path)
             opt_belief = jax.device_put(resume_state["opt_belief"])
         if "rms_state" in resume_state:
+            _validate_resume_tree("Running RMS", rms_state, resume_state["rms_state"], resume_path)
             rms_state = jax.device_put(resume_state["rms_state"])
         if "pfsp_pool" in resume_state and resume_state["pfsp_pool"]:
             for snap in resume_state["pfsp_pool"]:
@@ -432,7 +582,9 @@ def train_rl_v6(  # noqa: C901
     # Initialize parallel environments and stagger East-1..South-4 phases before sharding
     env_keys = jax.random.split(k_env, cfg.num_envs)
     env_state = jax.jit(jax.vmap(env.init))(env_keys)
-    env_state = _desync_hanchan_envs(env, env_state, k_desync, cfg.num_envs, cfg.round_mode)
+    env_state = _desync_hanchan_envs(
+        env, env_state, k_desync, cfg.num_envs, cfg.round_mode, reset_mode=reset_mode
+    )
     if use_pmap:
         env_state = shard_for_pmap(
             jax.tree_util.tree_map(lambda x: x.reshape((n_devices, envs_per_dev) + x.shape[1:]), env_state),
@@ -451,13 +603,15 @@ def train_rl_v6(  # noqa: C901
     # =========================================================================
     # JIT/PMAP 1: Vectorized Rollout (Per-Rollout Single-Snapshot PFSP, Zero Recompile!)
     # =========================================================================
+    use_oracle_phase2 = (not use_public) or bool(cfg.rnad.train_oracle_after_warmup)
+
     def _rollout_single_dev(
+        use_oracle: bool,
         init_env_state,
         p_pi,
         p_opp,
         p_b_ema,
         p_grp_base,
-        p_grp_ema,
         p_oracle,
         w_tab,
         learn_mask,
@@ -470,13 +624,19 @@ def train_rl_v6(  # noqa: C901
         opp_temp = float(cfg.rnad.opp_temperature)
 
         def eval_single_env_step(st, w_abs, l_mask_4, step_rng, is_self_play: bool):
-            k_drop, k_act, k_step, k_reset = jax.random.split(step_rng, 4)
+            k_drop, k_act, k_step, _ = jax.random.split(step_rng, 4)
             clean_st = clean_auto_reset_state(st)
             cp = clean_st.current_player.astype(jnp.int32)
             legal_mask = clean_st.legal_action_mask.astype(jnp.bool_)
 
             obs = encode_obs_v6(clean_st)
-            ora_planes = encode_oracle_planes(clean_st)
+            # The Oracle is auxiliary in the public-value path; after warmup it
+            # can be frozen, in which case its full forward is pure latency.
+            ora_planes = (
+                encode_oracle_planes(clean_st)
+                if use_oracle
+                else jnp.zeros((NUM_ORACLE_PLANES, 34), dtype=jnp.float32)
+            )
             grp_f = encode_grp_features(clean_st)
             tbl = extract_table_snapshot(clean_st)
             rsnap = None if cfg.rnad.freeze_belief else extract_ron_snapshot(clean_st)
@@ -515,16 +675,22 @@ def train_rl_v6(  # noqa: C901
                 curr_mat=grp_curr_4x4,
             )
 
-            ora_out = oracle_net.apply(
-                p_oracle,
-                planes=obs["planes"],
-                oracle_planes=ora_planes,
-                scalars=obs["scalars"],
-                w_table_ego=w_ego_4x4,
-                grp_logits_abs=grp_logits_base,
-                current_player=cp,
-                river_spatial_feat=b_out["river_spatial_feat"],
-            )
+            if use_oracle:
+                ora_out = oracle_net.apply(
+                    p_oracle,
+                    planes=obs["planes"],
+                    oracle_planes=ora_planes,
+                    scalars=obs["scalars"],
+                    w_table_ego=w_ego_4x4,
+                    grp_logits_abs=grp_logits_base,
+                    current_player=cp,
+                    river_spatial_feat=b_out["river_spatial_feat"],
+                )
+                v_oracle_4x4 = ora_out["probs_4x4"]
+                v_delta_u_ego = ora_out["delta_u_ego"]
+            else:
+                v_oracle_4x4 = jnp.zeros((4, 4), dtype=jnp.float32)
+                v_delta_u_ego = jnp.zeros((4,), dtype=jnp.float32)
 
             pol_kwargs = dict(
                 planes=obs["planes"],
@@ -600,13 +766,19 @@ def train_rl_v6(  # noqa: C901
             term_rank_4x4 = compute_terminal_rank_matrix_4x4(scores_post, raw_next.round_state.init_wind, terminated)
             term_u_abs = compute_terminal_utility_vector(term_rank_4x4, w_abs)
             rewards = jnp.where(terminated, term_u_abs, jnp.zeros_like(term_u_abs))
-            grp_ema_next_4x4 = grp_net.apply(p_grp_ema, encode_grp_features(raw_next))
+            # Store the 29-d next-state GRP features; the GRP_EMA forward for all
+            # transitions runs in ``prepare`` as one big batched apply instead of
+            # a small per-scan-step apply inside the rollout.
+            grp_ema_feat = encode_grp_features(raw_next)
 
-            next_st = jax.lax.cond(done, lambda: env.init(k_reset), lambda: raw_next)
+            # The auto-reset is applied once at the batch level in ``scan_step``.
+            # A per-lane cond here would make ``env.init``'s Yaku.CACHE a cond
+            # operand that vmap copies once per lane (the 20cf8ff regression).
+            next_st = raw_next
 
             trans = {
-                "planes": obs["planes"],
-                "oracle_planes": ora_planes,
+                "planes": obs["planes"].astype(plane_store_dtype),
+                "oracle_planes": ora_planes.astype(plane_store_dtype),
                 "scalars": obs["scalars"],
                 "river_tokens": obs["river_tokens"],
                 "river_tile_ids": obs["river_tile_ids"].astype(jnp.int8),
@@ -622,9 +794,9 @@ def train_rl_v6(  # noqa: C901
                 "call_threat_plane": call_threat,
                 "grp_logits_base": grp_logits_base,
                 "grp_curr_4x4": grp_curr_4x4,
-                "grp_ema_next_4x4": grp_ema_next_4x4,
-                "v_oracle_4x4": ora_out["probs_4x4"],
-                "v_delta_u_ego": ora_out["delta_u_ego"],
+                "grp_ema_feat": grp_ema_feat,
+                "v_oracle_4x4": v_oracle_4x4,
+                "v_delta_u_ego": v_delta_u_ego,
                 "belief_pred_mean": jnp.mean(b_out["p_deal"]),
                 "term_rank_4x4": term_rank_4x4,
                 "term_u_abs": term_u_abs,
@@ -658,6 +830,10 @@ def train_rl_v6(  # noqa: C901
             st_b, r = carry
             r, k_sub = jax.random.split(r)
             step_keys = jax.random.split(k_sub, envs_per_dev)
+            # The 4th split of each lane's key is ``k_reset`` in
+            # ``eval_single_env_step``. Recomputing it here is free and keeps the
+            # reset key out of the trajectory dict.
+            reset_keys = jax.vmap(lambda k: jax.random.split(k, 4))(step_keys)[:, 3]
             parts_st, parts_tr = [], []
             if n_sp_per_dev > 0:
                 st_sp, tr_sp = jax.vmap(lambda s, w, lm_, k: eval_single_env_step(s, w, lm_, k, is_self_play=True))(
@@ -684,16 +860,24 @@ def train_rl_v6(  # noqa: C901
                     lambda a, b: jnp.concatenate([a, b], axis=0), parts_st[0], parts_st[1]
                 )
                 trans_b = jax.tree_util.tree_map(lambda a, b: jnp.concatenate([a, b], axis=0), parts_tr[0], parts_tr[1])
+            # One batch-level reset instead of a per-lane cond inside the vmap.
+            # The terminal targets above were computed from ``raw_next`` before
+            # this point, so they still see the terminal state.
+            next_st_b = _batch_auto_reset(env, next_st_b, trans_b["done"], reset_keys, mode=reset_mode)
             return (next_st_b, r), trans_b
 
-        (final_st_b, _), traj_tb = jax.lax.scan(scan_step, (init_env_state, roll_rng), None, length=cfg.num_steps)
+        (final_st_b, _), traj_tb = jax.lax.scan(scan_step, (init_env_state, roll_rng), None, length=cfg.num_steps, unroll=1)
 
         # Compute bootstrap V_oracle(s_T) at final_st_b for Dual-Rate Simplex TD(lambda)
         def eval_bootstrap(st, w_abs):
             clean_st = clean_auto_reset_state(st)
             cp = clean_st.current_player.astype(jnp.int32)
             obs = encode_obs_v6(clean_st)
-            ora_planes = encode_oracle_planes(clean_st)
+            ora_planes = (
+                encode_oracle_planes(clean_st)
+                if use_oracle
+                else jnp.zeros((NUM_ORACLE_PLANES, 34), dtype=jnp.float32)
+            )
             grp_f = encode_grp_features(clean_st)
             tbl = extract_table_snapshot(clean_st)
             w_ego_4x4 = rotate_utility_matrix_ego(w_abs, cp)
@@ -712,16 +896,20 @@ def train_rl_v6(  # noqa: C901
                 temperature_cal=t_cal,
             )
             grp_curr_4x4, grp_logits_base = grp_net.apply(p_grp_base, grp_f, return_logits=True)
-            ora_out = oracle_net.apply(
-                p_oracle,
-                planes=obs["planes"],
-                oracle_planes=ora_planes,
-                scalars=obs["scalars"],
-                w_table_ego=w_ego_4x4,
-                grp_logits_abs=grp_logits_base,
-                current_player=cp,
-                river_spatial_feat=b_out["river_spatial_feat"],
-            )
+            if use_oracle:
+                ora_out = oracle_net.apply(
+                    p_oracle,
+                    planes=obs["planes"],
+                    oracle_planes=ora_planes,
+                    scalars=obs["scalars"],
+                    w_table_ego=w_ego_4x4,
+                    grp_logits_abs=grp_logits_base,
+                    current_player=cp,
+                    river_spatial_feat=b_out["river_spatial_feat"],
+                )
+                v_boot = ora_out["probs_4x4"]
+            else:
+                v_boot = jnp.zeros((4, 4), dtype=jnp.float32)
             if use_public:
                 du_ron_3opp, du_ron_87, du_agari_3, du_ryu, call_threat = compute_analytical_trinity(
                     s_table=tbl,
@@ -759,12 +947,25 @@ def train_rl_v6(  # noqa: C901
             else:
                 g_boot = jnp.zeros((cfg.model.global_hidden_dim,), dtype=jnp.float32)
                 rank_boot_ego = jnp.zeros((4, 4), dtype=jnp.float32)
-            return ora_out["probs_4x4"], g_boot, rank_boot_ego, cp
+            return v_boot, g_boot, rank_boot_ego, cp
 
         v_boot_b, g_boot_b, rank_boot_ego_b, cp_boot_b = jax.vmap(eval_bootstrap)(final_st_b, w_tab)
         return final_st_b, traj_tb, v_boot_b, g_boot_b, rank_boot_ego_b, cp_boot_b
 
-    rollout_fn = jax.pmap(_rollout_single_dev) if use_pmap else jax.jit(_rollout_single_dev)
+    # Donate the rollout input env_state: it is dead after the scan and the
+    # output is a different buffer. Params/optimizer states are deliberately NOT
+    # donated: the rank target head aliases params_pi, and the TPU self-heal
+    # snapshots keep device views of the live buffers.
+    def _compiled_rollout(use_oracle: bool):
+        fn = partial(_rollout_single_dev, use_oracle)
+        return (
+            jax.pmap(fn, donate_argnums=(0,))
+            if use_pmap
+            else jax.jit(fn, donate_argnums=(0,))
+        )
+
+    rollout_oracle_fn = _compiled_rollout(True)
+    rollout_no_oracle_fn = None if use_oracle_phase2 else _compiled_rollout(False)
 
     n_total = cfg.num_envs * cfg.num_steps
     n_per_dev = envs_per_dev * cfg.num_steps
@@ -775,7 +976,7 @@ def train_rl_v6(  # noqa: C901
     # =========================================================================
     # JIT/PMAP 2: Dual-Rate Simplex TD + Tail Masking + Running-RMS + Cached Anchors
     # =========================================================================
-    def _make_prepare_fn(precompute_bc_rho: bool):
+    def _make_prepare_fn(precompute_bc_rho: bool):  # noqa: C901
         def _prepare_single_dev(
             traj_tb,
             v_boot_b,
@@ -786,14 +987,31 @@ def train_rl_v6(  # noqa: C901
             p_bc,
             p_rho_base,
             p_target_head,
+            p_grp_ema,
         ):
-            # Transpose (T, B, ...) -> (B, T, ...)
+            # Transpose (T, B, ...) -> (B, T, ...) for the sequential TD /
+            # per-env target math. The big observation tensors are never
+            # flattened through this view: ``flat`` below takes them straight
+            # from the contiguous (T, B) scan output, which avoids a second
+            # full-trajectory materialization (hundreds of MB at large B).
             traj_bt = jax.tree_util.tree_map(lambda x: jnp.swapaxes(x, 0, 1), traj_tb)
+
+            def _flat_bt(x: Any) -> Any:
+                """Flatten a (B, T, ...) array into the same T-major row order
+                as ``flat`` (which reshapes the (T, B, ...) scan output)."""
+                return jnp.swapaxes(x, 0, 1).reshape((n_per_dev,) + x.shape[2:])
+            # One batched GRP_EMA forward for every transition in the rollout.
+            # The rollout used to apply it once per scan step (0.42 ms/step);
+            # the values are the same function of the stored 29-d features.
+            grp_ema_next_4x4 = grp_net.apply(
+                p_grp_ema,
+                traj_bt["grp_ema_feat"].reshape((-1, GRP_FEATURE_DIM)),
+            ).reshape(traj_bt["grp_ema_feat"].shape[:-1] + (4, 4))
 
             targets_4x4 = calculate_dual_rate_simplex_td_lambda(
                 v_oracle_4x4=traj_bt["v_oracle_4x4"],
                 v_bootstrap_4x4=v_boot_b,
-                grp_ema_next_4x4=traj_bt["grp_ema_next_4x4"],
+                grp_ema_next_4x4=grp_ema_next_4x4,
                 terminal_rank_4x4=traj_bt["term_rank_4x4"],
                 dones=traj_bt["done"],
                 round_ended=traj_bt["round_ended"],
@@ -827,8 +1045,8 @@ def train_rl_v6(  # noqa: C901
                 if cfg.rnad.grp_bootstrap_target:
                     # Public fallback: the frozen GRP table prior is stronger than
                     # the local head on the held-out shards (CE 1.10 vs 1.17+).
-                    next_target_4x4 = traj_bt["grp_ema_next_4x4"]
-                    boot_target_4x4 = traj_bt["grp_ema_next_4x4"][:, -1]
+                    next_target_4x4 = grp_ema_next_4x4
+                    boot_target_4x4 = grp_ema_next_4x4[:, -1]
                 else:
                     next_target_4x4 = rank_probs_abs_next
                     boot_target_4x4 = rank_boot_target_abs
@@ -1025,23 +1243,26 @@ def train_rl_v6(  # noqa: C901
                         "legal_mask",
                     ]
                 )
-            flat = {k: traj_bt[k].reshape((n_per_dev,) + traj_bt[k].shape[2:]) for k in dict.fromkeys(keep_keys)}
-            flat["targets_4x4"] = targets_4x4.reshape((n_per_dev, 4, 4))
-            flat["delta_u_target_ego"] = delta_u_target_ego.reshape((n_per_dev, 4))
-            flat["round_valid"] = round_valid.reshape((n_per_dev,))
-            flat["win_ego"] = win_ego.reshape((n_per_dev,))
-            flat["score_delta_ego"] = score_delta_ego.reshape((n_per_dev, 4))
-            flat["aux_valid"] = aux_valid.reshape((n_per_dev,))
+            flat = {
+                k: traj_tb[k].reshape((n_per_dev,) + traj_tb[k].shape[2:])
+                for k in dict.fromkeys(keep_keys)
+            }
+            flat["targets_4x4"] = _flat_bt(targets_4x4)
+            flat["delta_u_target_ego"] = _flat_bt(delta_u_target_ego)
+            flat["round_valid"] = _flat_bt(round_valid)
+            flat["win_ego"] = _flat_bt(win_ego)
+            flat["score_delta_ego"] = _flat_bt(score_delta_ego)
+            flat["aux_valid"] = _flat_bt(aux_valid)
             # Public value/rank targets (zero in the legacy path; the loss branches).
-            flat["v_me"] = traj_bt["v_me"].reshape((n_per_dev,))
-            flat["v_target"] = v_target_policy.reshape((n_per_dev,))
-            flat["rank_probs_ego"] = rank_probs_ego_t.reshape((n_per_dev, 4, 4))
-            flat["target_rank_probs_ego"] = targets_policy_ego.reshape((n_per_dev, 4, 4))
+            flat["v_me"] = _flat_bt(traj_bt["v_me"])
+            flat["v_target"] = _flat_bt(v_target_policy)
+            flat["rank_probs_ego"] = _flat_bt(rank_probs_ego_t)
+            flat["target_rank_probs_ego"] = _flat_bt(targets_policy_ego)
 
             if precompute_bc_rho:
-                flat["adv_scaled"] = scaled_adv.reshape((n_per_dev,))
+                flat["adv_scaled"] = _flat_bt(scaled_adv)
                 policy_learn_mask = traj_bt["is_learn"] if use_public else (traj_bt["is_learn"] & round_valid)
-                flat["is_learn_eff"] = policy_learn_mask.reshape((n_per_dev,))
+                flat["is_learn_eff"] = _flat_bt(policy_learn_mask)
 
                 def _eval_bc_rho_chunk(_, chunk):
                     mask_c = chunk["legal_mask"]
@@ -1097,7 +1318,7 @@ def train_rl_v6(  # noqa: C901
                     "legal_mask",
                 )
                 chunk_in = {k: flat[k].reshape((n_chunks, prep_chunk) + flat[k].shape[1:]) for k in chunk_keys}
-                _, (bc_lg_c, log_rho_c) = jax.lax.scan(_eval_bc_rho_chunk, None, chunk_in)
+                _, (bc_lg_c, log_rho_c) = jax.lax.scan(_eval_bc_rho_chunk, None, chunk_in, unroll=1)
                 flat["bc_logits"] = bc_lg_c.reshape((n_per_dev, Action.NUM_ACTION))
                 flat["log_rho"] = log_rho_c.reshape((n_per_dev, Action.NUM_ACTION))
 
@@ -1105,7 +1326,9 @@ def train_rl_v6(  # noqa: C901
                 ron_overflow = jnp.bool_(False)
             else:
                 eff_ron_k_max = max(int(cfg.rnad.ron_k_max), 2 * n_per_dev)
-                rsnap_flat = jax.tree_util.tree_map(lambda x: x.reshape((n_per_dev,) + x.shape[2:]), traj_bt["rsnap"])
+                rsnap_flat = jax.tree_util.tree_map(
+                    lambda x: x.reshape((n_per_dev,) + x.shape[2:]), traj_tb["rsnap"]
+                )
                 y_ron, y_sb, y_ct, y_ten, ron_overflow = compute_sparse_belief_labels(rsnap_flat, k_max=eff_ron_k_max)
                 if use_pmap:
                     ron_overflow = jax.lax.pmax(ron_overflow.astype(jnp.int32), axis_name="devices") > 0
@@ -1377,6 +1600,13 @@ def train_rl_v6(  # noqa: C901
         }
         params_target_head = _rep(_dummy_head) if use_pmap else _dummy_head
     if use_public and resume_state is not None and resume_state.get("params_target_head") is not None:
+        _validate_resume_tree(
+            "Policy target head",
+            _unrep(params_target_head),
+            resume_state["params_target_head"],
+            resume_path,
+            require_fp32=True,
+        )
         params_target_head = _rep(jax.device_put(resume_state["params_target_head"]))
 
     def _save_resume_ckpt(completed_upd: int) -> None:
@@ -1400,6 +1630,7 @@ def train_rl_v6(  # noqa: C901
             "history": list(history),
             "steps_since_outer_reset": int(steps_since_outer_reset),
             "healer_lr_scale": float(healer.current_lr_scale),
+            "kl_lr_scale": float(kl_lr_scale),
             "t_cal": float(belief_t_cal),
         }
         saved = _atomic_save_pickle(checkpoint_path, payload)
@@ -1407,6 +1638,11 @@ def train_rl_v6(  # noqa: C901
             print(f"[Phase 1/2 RL] Saved resumable checkpoint at upd {completed_upd} -> {saved}", flush=True)
         if on_checkpoint is not None:
             on_checkpoint(completed_upd, saved)
+        if on_checkpoint_state is not None:
+            # Reuse the in-memory payload: the periodic evaluator used to reopen
+            # the just-written 34-74 MB pickle, a second synchronous host read
+            # of the same parameters.
+            on_checkpoint_state(completed_upd, payload)
 
     # Initial healthy checkpoint before updates (stored un-replicated on host)
     healer.save_checkpoint(
@@ -1422,6 +1658,7 @@ def train_rl_v6(  # noqa: C901
             "params_b_ema": _unrep(params_b_ema),
             "rms_state": _unrep(rms_state),
         },
+        to_host=snapshot_to_host,
     )
 
     if start_update >= cfg.num_updates:
@@ -1441,7 +1678,11 @@ def train_rl_v6(  # noqa: C901
         )
     t_rl_start = time.perf_counter()
     last_eff_lr: Optional[float] = None
-    cached_opp_key: Optional[int] = None
+    kl_lr_scale = float(resume_state.get("kl_lr_scale", 1.0)) if resume_state is not None else 1.0
+    # Compare opponent pool members by identity, not by ``id()``: after a deque
+    # eviction CPython may reuse the address for a brand-new dict, which would
+    # silently install the wrong (evicted) opponent from the stale cache.
+    cached_opp_obj: Any = None
     cached_opp_exec: Any = None
     warmup_unlocked = start_update >= int(cfg.rnad.warmup_updates)
     extra_warmup_used = 0
@@ -1531,7 +1772,7 @@ def train_rl_v6(  # noqa: C901
             steps_since_outer_reset += 1
         else:
             frac = 1.0
-        eff_lr = float(cfg.rnad.policy_lr) * healer.current_lr_scale * frac
+        eff_lr = float(cfg.rnad.policy_lr) * healer.current_lr_scale * frac * kl_lr_scale
         if last_eff_lr is None or abs(eff_lr - last_eff_lr) > 1e-12:
             opt_pi = set_injected_lr(opt_pi, eff_lr, n_devices=n_devices if use_pmap else 1)
             last_eff_lr = eff_lr
@@ -1546,8 +1787,8 @@ def train_rl_v6(  # noqa: C901
             p = p / max(p.sum(), 1e-12)
             opp_idx = int(np_rng.choice(len(opponent_pool), p=p))
             chosen_opp = opponent_pool[opp_idx]
-            if cached_opp_key != id(chosen_opp):
-                cached_opp_key = id(chosen_opp)
+            if chosen_opp is not cached_opp_obj:
+                cached_opp_obj = chosen_opp
                 cached_opp_exec = _rep(jax.device_put(chosen_opp))
             params_opp = cached_opp_exec
         elif len(pfsp_pool) > 1 and np_rng.random() < 0.50:
@@ -1555,8 +1796,8 @@ def train_rl_v6(  # noqa: C901
         else:
             opp_idx = int(np_rng.integers(0, len(pfsp_pool)))
             chosen_opp = pfsp_pool[opp_idx]
-            if cached_opp_key != id(chosen_opp):
-                cached_opp_key = id(chosen_opp)
+            if chosen_opp is not cached_opp_obj:
+                cached_opp_obj = chosen_opp
                 cached_opp_exec = _rep(jax.device_put(chosen_opp))
             params_opp = cached_opp_exec
 
@@ -1569,19 +1810,25 @@ def train_rl_v6(  # noqa: C901
             g_boot_b,
             rank_boot_ego_b,
             cp_boot_b,
-        ) = rollout_fn(
+        ) = (
+            rollout_oracle_fn if (in_warmup or use_oracle_phase2) else rollout_no_oracle_fn
+        )(
             env_state,
             params_pi,
             params_opp,
             params_b_ema,
             params_grp_base_exec,
-            params_grp_ema_exec,
             params_oracle,
             w_tables_exec,
             learn_mask_exec,
             t_cal_arr,
             k_roll_exec,
         )
+        if _marks is not None:
+            # The rollout is dispatched asynchronously; block here so its device
+            # time is booked to "rollout" instead of the next host read (the deck
+            # probe), which would otherwise absorb it.
+            jax.block_until_ready(env_state)
         _t = _prof_mark(_marks, "rollout", _t)
 
         # Structural deck uniqueness probe
@@ -1613,6 +1860,7 @@ def train_rl_v6(  # noqa: C901
             params_bc_exec,
             params_rho_base,
             params_target_head,
+            params_grp_ema_exec,
         )
         ron_overflow_host = bool(np.asarray(jax.device_get(_unrep(ron_overflow_flag))))
         if ron_overflow_host and verbose:
@@ -1636,21 +1884,43 @@ def train_rl_v6(  # noqa: C901
             if use_public
             else float(cfg.rnad.entropy_coef)
         )
+        # Replicate once per update, not once per minibatch: each ``_rep`` is a
+        # host->device broadcast and the old per-minibatch call added two more
+        # synchronizing transfers to every step.
+        alpha_exec = _rep(jnp.asarray(alpha_val, dtype=jnp.float32))
+        entropy_exec = _rep(jnp.asarray(entropy_val, dtype=jnp.float32))
 
-        upd_metrics_acc: Dict[str, List[float]] = {}
+        # Device-side metric accumulators for this update: no per-minibatch
+        # host readback (see ``_acc_minibatch_metrics``).
+        metric_sums: Dict[str, Any] = {}
+        metric_counts: Dict[str, int] = {}
+        finite_acc = jnp.bool_(True)
         all_finite = True
 
-        # 1. Decoupled Oracle Update (host-RAM sliding replay when freeze_belief & replay_updates > 1)
-        if use_ora_replay:
-            rv_raw = np.asarray(jax.device_get(flat_batch["round_valid"]), dtype=bool)
-            rv_np = rv_raw.reshape((n_devices * n_per_dev,)) if use_pmap else rv_raw.reshape((n_per_dev,))
+        # 1. Decoupled Oracle Update (host-RAM sliding replay when freeze_belief & replay_updates > 1).
+        # In the public-value path the Oracle is auxiliary only (the policy target
+        # is the rank head), so after the warmup gate it can be frozen; the
+        # legacy path still needs it every update.
+        train_oracle_now = in_warmup or use_oracle_phase2
+        if train_oracle_now and use_ora_replay:
+            # Gather the round-valid rows on the device first and transfer only
+            # those. The old path copied every full key (planes, oracle planes,
+            # ...) to host and masked there: 0.6-4.9 GB per update at B=128-256,
+            # enough to OOM a Kaggle host for a handful of replay chunks.
+            flat_n = n_devices * n_per_dev if use_pmap else n_per_dev
+            rv_flat = flat_batch["round_valid"].reshape((flat_n,))
+            rv_np = np.asarray(jax.device_get(rv_flat), dtype=bool)
             if bool(np.any(rv_np)):
+                sel = jnp.asarray(np.flatnonzero(rv_np), dtype=jnp.int32)
                 chunk_host: Dict[str, np.ndarray] = {}
                 for k in ORA_BUF_KEYS:
-                    a_np = np.asarray(jax.device_get(flat_batch[k]))
-                    if use_pmap:
-                        a_np = a_np.reshape((n_devices * n_per_dev,) + a_np.shape[2:])
-                    a_val = a_np[rv_np]
+                    leaf = flat_batch[k]
+                    leaf = (
+                        leaf.reshape((flat_n,) + leaf.shape[2:])
+                        if use_pmap
+                        else leaf.reshape((n_per_dev,) + leaf.shape[1:])
+                    )
+                    a_val = np.asarray(jax.device_get(leaf[sel]))
                     if k in ORA_FP16_KEYS:
                         a_val = a_val.astype(np.float16, copy=False)
                     chunk_host[k] = a_val
@@ -1692,12 +1962,10 @@ def train_rl_v6(  # noqa: C901
                     params_oracle, opt_oracle, m_ora_dict = update_ora_mb(
                         params_oracle, opt_oracle, params_b_ema, mb_ora, t_cal_arr
                     )
-                    m_ora_single = _unrep(m_ora_dict)
-                    if float(m_ora_single["ora_finite_grads"]) < 0.5:
-                        all_finite = False
-                    for mk, mv in m_ora_single.items():
-                        upd_metrics_acc.setdefault(mk, []).append(float(mv))
-        else:
+                    metric_sums, metric_counts, finite_acc = _acc_minibatch_metrics(
+                        metric_sums, metric_counts, finite_acc, _unrep(m_ora_dict)
+                    )
+        elif train_oracle_now:
             for _ in range(ora_update_epochs):
                 perm_o = np_rng.permutation(n_per_dev)
                 for start in range(0, n_per_dev, mb_per_dev):
@@ -1712,16 +1980,61 @@ def train_rl_v6(  # noqa: C901
                     params_oracle, opt_oracle, m_ora_dict = update_ora_mb(
                         params_oracle, opt_oracle, params_b_ema, mb_ora, t_cal_arr
                     )
-                    m_ora_single = _unrep(m_ora_dict)
-                    if float(m_ora_single["ora_finite_grads"]) < 0.5:
-                        all_finite = False
-                    for mk, mv in m_ora_single.items():
-                        upd_metrics_acc.setdefault(mk, []).append(float(mv))
+                    metric_sums, metric_counts, finite_acc = _acc_minibatch_metrics(
+                        metric_sums, metric_counts, finite_acc, _unrep(m_ora_dict)
+                    )
         _t = _prof_mark(_marks, "oracle_update", _t)
 
         # 2. Strictly On-Policy Belief / Policy Update (skipped during warmup when freeze_belief=True)
         bel_pi_step_fn = update_bel_pi_warmup if in_warmup else update_bel_pi_full
         if bel_pi_step_fn is not None:
+            # Gather only the keys the belief/policy step reads. The full
+            # ``flat_batch`` also carries oracle-only planes and targets
+            # (~10 KB/row), which the policy minibatch used to copy for nothing.
+            if in_warmup and not cfg.rnad.freeze_belief:
+                pi_mb_keys = (
+                    "planes",
+                    "scalars",
+                    "river_tokens",
+                    "river_tile_ids",
+                    "river_valid_mask",
+                    "w_opp_5d",
+                    "y_ron",
+                    "y_score_bin",
+                    "y_call_threat",
+                    "y_tenpai",
+                )
+            else:
+                pi_mb_keys = [
+                    "planes",
+                    "scalars",
+                    "river_tokens",
+                    "river_tile_ids",
+                    "river_valid_mask",
+                    "last_draw_type",
+                    "is_last_draw_red",
+                    "target_type",
+                    "target_is_red",
+                    "w_table_ego",
+                    "delta_u_ron_3opp",
+                    "call_threat_plane",
+                    "delta_u_ron_87",
+                    "delta_u_agari_3",
+                    "delta_u_ryuukyoku",
+                    "action",
+                    "old_log_prob",
+                    "legal_mask",
+                    "adv_scaled",
+                    "bc_logits",
+                    "log_rho",
+                    "is_learn_eff",
+                    "v_target",
+                    "target_rank_probs_ego",
+                ]
+                if not cfg.rnad.freeze_belief:
+                    # Belief-only keys: absent from ``flat`` when the belief
+                    # update is frozen, and never read by the policy.
+                    pi_mb_keys += ["w_opp_5d", "y_ron", "y_score_bin", "y_call_threat", "y_tenpai"]
             for _ in range(cfg.update_epochs):
                 perm = np_rng.permutation(n_per_dev)
                 for start in range(0, n_per_dev, mb_per_dev):
@@ -1730,9 +2043,9 @@ def train_rl_v6(  # noqa: C901
                         continue
                     idx_j = jnp.asarray(idx_np, dtype=jnp.int32)
                     if use_pmap:
-                        mb = jax.tree_util.tree_map(lambda x: x[:, idx_j], flat_batch)
+                        mb = {k: flat_batch[k][:, idx_j] for k in pi_mb_keys}
                     else:
-                        mb = jax.tree_util.tree_map(lambda x: x[idx_j], flat_batch)
+                        mb = {k: flat_batch[k][idx_j] for k in pi_mb_keys}
                     (
                         params_pi,
                         opt_pi,
@@ -1749,14 +2062,12 @@ def train_rl_v6(  # noqa: C901
                         mb,
                         shield_lam,
                         ron_overflow_flag,
-                        _rep(jnp.asarray(alpha_val, dtype=jnp.float32)),
-                        _rep(jnp.asarray(entropy_val, dtype=jnp.float32)),
+                        alpha_exec,
+                        entropy_exec,
                     )
-                    m_single = _unrep(m_dict)
-                    if float(m_single["finite_grads"]) < 0.5:
-                        all_finite = False
-                    for mk, mv in m_single.items():
-                        upd_metrics_acc.setdefault(mk, []).append(float(mv))
+                    metric_sums, metric_counts, finite_acc = _acc_minibatch_metrics(
+                        metric_sums, metric_counts, finite_acc, _unrep(m_dict)
+                    )
         else:
             for mk, mv in (
                 ("belief_loss", 0.0),
@@ -1784,7 +2095,8 @@ def train_rl_v6(  # noqa: C901
                 ("beta_risk", 0.0),
                 ("beta_offense", 0.0),
             ):
-                upd_metrics_acc[mk] = [mv]
+                metric_sums[mk] = jnp.asarray(mv, dtype=jnp.float32)
+                metric_counts[mk] = 1
         if use_public:
             # Polyak target head: lag the public rank/value head by value_target_tau.
             online_head = extract_rank_head(params_pi)
@@ -1798,40 +2110,84 @@ def train_rl_v6(  # noqa: C901
 
         jax.block_until_ready((params_pi, params_oracle))
         upd_wall_s = max(time.perf_counter() - t_upd_start, 1e-6)
+        # One host transfer for all prepare scalars instead of seven syncs.
+        (
+            _adv_rms,
+            _adv_mean,
+            _oracle_r2,
+            _oracle_r2_late,
+            _comp_frac,
+            _riichi_adv_gap,
+            _riichi_pg,
+        ) = jax.device_get(
+            _unrep(
+                (
+                    rms_val,
+                    adv_mean_arr,
+                    oracle_r2_arr,
+                    oracle_r2_late_arr,
+                    comp_frac_arr,
+                    riichi_adv_gap_arr,
+                    riichi_pg_arr,
+                )
+            )
+        )
         summary = {
             "update": float(upd),
             "in_warmup": float(in_warmup),
-            "adv_rms": float(_unrep(rms_val)),
-            "adv_mean": float(np.asarray(jax.device_get(_unrep(adv_mean_arr)))),
-            "oracle_r2": float(np.asarray(jax.device_get(_unrep(oracle_r2_arr)))),
-            "oracle_r2_late": float(np.asarray(jax.device_get(_unrep(oracle_r2_late_arr)))),
-            "completed_round_frac": float(np.asarray(jax.device_get(_unrep(comp_frac_arr)))),
-            "riichi_adv_gap": float(np.asarray(jax.device_get(_unrep(riichi_adv_gap_arr)))),
-            "riichi_pg": float(np.asarray(jax.device_get(_unrep(riichi_pg_arr)))),
+            "adv_rms": float(np.asarray(_adv_rms)),
+            "adv_mean": float(np.asarray(_adv_mean)),
+            "oracle_r2": float(np.asarray(_oracle_r2)),
+            "oracle_r2_late": float(np.asarray(_oracle_r2_late)),
+            "completed_round_frac": float(np.asarray(_comp_frac)),
+            "riichi_adv_gap": float(np.asarray(_riichi_adv_gap)),
+            "riichi_pg": float(np.asarray(_riichi_pg)),
             "ron_overflow": float(ron_overflow_host),
             "eff_policy_lr": float(eff_lr),
+            "kl_lr_scale": float(kl_lr_scale),
             "shield_lambda": float(shield_lam_val),
             "distinct_deck_ratio": float(distinct_ratio),
             "update_wall_s": float(upd_wall_s),
             "sps": float(n_total / upd_wall_s),
         }
-        for mk, vals in upd_metrics_acc.items():
-            summary[mk] = float(np.mean(vals)) if vals else 0.0
+        # One host transfer for every metric of the whole update.
+        # ``metric_sums`` already holds unreplicated scalars (``_unrep`` was
+        # applied to each minibatch result), so no second leading-axis slice.
+        metric_host = jax.tree_util.tree_map(lambda x: np.asarray(jax.device_get(x)), metric_sums)
+        finite_host = np.asarray(jax.device_get(finite_acc)).reshape(-1)
+        all_finite = bool(finite_host[0]) if finite_host.size else True
+        for mk, total in metric_host.items():
+            summary[mk] = float(total) / max(int(metric_counts.get(mk, 1)), 1)
         summary["finite_grads"] = 1.0 if all_finite else 0.0
         if cfg.rnad.freeze_belief:
             summary["belief_pred_mean"] = float(np.asarray(jax.device_get(_unrep(bel_pred_mean_arr))))
         # Exact weighted average across minibatches (avoids 0-dilution on sparse Riichi/Call states)
-        sum_n_rii = float(np.sum(upd_metrics_acc.get("n_riichi_legal", [0.0])))
-        sum_p_rii = float(np.sum(upd_metrics_acc.get("p_riichi_sum", [0.0])))
-        epoch_scale = float(n_devices) / max(float(cfg.update_epochs), 1.0)
+        sum_n_rii = float(metric_host.get("n_riichi_legal", 0.0))
+        sum_p_rii = float(metric_host.get("p_riichi_sum", 0.0))
+        # Each pmap'd minibatch reports a per-device mean; scale only when the
+        # update really ran across n_devices. With single-device jit the old
+        # unconditional ``n_devices`` multiplied the logged counts by 8.
+        epoch_scale = float(n_devices if use_pmap else 1) / max(float(cfg.update_epochs), 1.0)
         summary["p_riichi_legal"] = (sum_p_rii / sum_n_rii) if sum_n_rii > 0.0 else 0.0
         summary["p_riichi_sum"] = sum_p_rii * epoch_scale
         summary["n_riichi_legal"] = sum_n_rii * epoch_scale
-        sum_n_call = float(np.sum(upd_metrics_acc.get("n_call_legal", [0.0])))
-        sum_p_call = float(np.sum(upd_metrics_acc.get("p_call_sum", [0.0])))
+        sum_n_call = float(metric_host.get("n_call_legal", 0.0))
+        sum_p_call = float(metric_host.get("p_call_sum", 0.0))
         summary["p_call_legal"] = (sum_p_call / sum_n_call) if sum_n_call > 0.0 else 0.0
         summary["p_call_sum"] = sum_p_call * epoch_scale
         summary["n_call_legal"] = sum_n_call * epoch_scale
+
+        # PPO KL-targeted LR controller (opt-in). Applied to the NEXT update;
+        # the current update already ran at ``eff_lr``.
+        if (
+            float(cfg.rnad.target_kl) > 0.0
+            and (not in_warmup)
+            and np.isfinite(summary.get("approx_kl", float("nan")))
+        ):
+            _kl = float(summary.get("approx_kl", 0.0))
+            _factor = (float(cfg.rnad.target_kl) / max(_kl, 1e-8)) ** 0.5
+            kl_lr_scale = float(np.clip(kl_lr_scale * _factor, 0.25, 8.0))
+            summary["kl_lr_scale"] = float(kl_lr_scale)
 
         # Oracle readiness gate before unlocking Phase 2 + clear warmup noise from RunningRMS
         if in_warmup and ((upd + 1) >= int(cfg.rnad.warmup_updates)):
@@ -1858,6 +2214,7 @@ def train_rl_v6(  # noqa: C901
                             "rms_state": _unrep(rms_state),
                             "params_target_head": _unrep(params_target_head) if use_public else None,
                         },
+                        to_host=snapshot_to_host,
                     )
             elif extra_warmup_used < max_extra_warmup:
                 extra_warmup_used += 1
@@ -1925,6 +2282,7 @@ def train_rl_v6(  # noqa: C901
                         "rms_state": _unrep(rms_state),
                         "params_target_head": _unrep(params_target_head) if use_public else None,
                     },
+                    to_host=snapshot_to_host,
                 )
         _t = _prof_mark(_marks, "health", _t)
         if _PROFILE:
@@ -1959,9 +2317,12 @@ def train_rl_v6(  # noqa: C901
                 f"[RL {phase_tag}] upd {upd + 1}/{cfg.num_updates} ({upd_wall_s:.1f}s, {summary['sps']:,.0f} sps) | "
                 f"ora_ce={summary.get('oracle_rank_ce', 0.0):.3f} r2={summary.get('oracle_r2', 0.0):.3f}({summary.get('oracle_r2_late', 0.0):.2f}) "
                 f"adv_m={summary.get('adv_mean', 0.0):+.4f} ent={summary.get('policy_entropy', 0.0):.3f} "
-                f"kl={summary.get('approx_kl', 0.0):.4f} bc_kl={summary.get('bc_kl', 0.0):.4f} "
+                f"lr={summary.get('eff_policy_lr', 0.0):.2e} act={summary.get('active_frac', 0.0):.2f} "
+                f"kl={summary.get('approx_kl', 0.0):.4f} rnad={summary.get('rnad_kl', 0.0):.4f} "
+                f"bc_kl={summary.get('bc_kl', 0.0):.4f} "
                 f"p_rii={summary.get('p_riichi_legal', 0.0):.3f}(n={int(summary.get('n_riichi_legal', 0.0))}) "
-                f"rii_pg={summary.get('riichi_pg', 0.0):+.4f} p_call={summary.get('p_call_legal', 0.0):.3f} "
+                f"rii_pg={summary.get('riichi_pg', 0.0):+.4f} "
+                f"p_call={summary.get('p_call_legal', 0.0):.3f}(n={int(summary.get('n_call_legal', 0.0))}) "
                 f"b_r={summary.get('beta_risk', 0.0):.3f} b_o={summary.get('beta_offense', 0.0):.3f} | "
                 f"ETA={eta_s / 60:.1f}m{heal_str}",
                 flush=True,

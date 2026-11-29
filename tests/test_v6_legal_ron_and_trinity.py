@@ -20,7 +20,7 @@ from mahjong_rl.algo.utility import W_PHOENIX_7D, W_PHOENIX_10D
 from mahjong_rl.config import ModelConfig
 from mahjong_rl.features.obs_2d import clean_auto_reset_state
 from mahjong_rl.models.equivariant import SovereignPolicyNet
-from mahjong_rl.models.grp import GRP_FEATURE_DIM, GRPNet, scores_to_rank_matrix_4x4
+from mahjong_rl.models.grp import scores_to_rank_matrix_4x4
 
 
 def test_resolve_discard_action_all_modes():
@@ -51,7 +51,8 @@ def test_resolve_discard_action_all_modes():
 def test_simulate_ron_transition_bit_exact_rules():
     """Test 3: Single ron, double ron head-bump honba/kyotaku, tobi, and South-4 agari-yame."""
     # Constant dummy GRP returning uniform (4, 4) for non-terminal states
-    dummy_grp = lambda gf: jnp.full((4, 4), 0.25, dtype=jnp.float32)
+    def dummy_grp(gf):
+        return jnp.full((4, 4), 0.25, dtype=jnp.float32)
 
     # Case A: Double Ron with honba=2 (600 pts = 6 units) and kyotaku=3 (3000 pts = 30 units).
     # Loser = seat 0, winners = seat 1 (head-bump!) and seat 2.
@@ -265,6 +266,7 @@ def test_analytical_physics_trinity_invariants():
         delta_u_ryuukyoku=jnp.array([0.0]),
         delta_u_ron_87=jnp.zeros((1, 87)),
         legal_action_mask=jnp.ones((1, 87), dtype=jnp.bool_),
+        return_aux=True,
     )
     # Compare outputs with huge offense_gain vs zero offense_gain ONLY via raw_logits check:
     # PASS (84) - TSUMO (73) difference MUST NOT be affected by offense residual!

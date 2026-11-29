@@ -117,10 +117,19 @@ class RNaDConfig:
     riichi_loss_weight: float = 1.0
     call_loss_weight: float = 1.0
     # Optional PPO KL-targeted LR controller: 0 disables. When > 0, the next
-    # update's policy LR is scaled by sqrt(target_kl / approx_kl), clipped to
-    # [0.25x, 8x] of the base LR. This counteracts the very small KL of the
-    # conservative 3e-5 base LR without changing the objective.
+    # update's policy LR is scaled by sqrt(target_kl / approx_kl). The controller
+    # is bounded and rate-limited so it cannot wind up and silently cancel a
+    # self-healing LR cut:
+    #   - scale clipped to [kl_lr_min, kl_lr_max]
+    #   - at most +/-kl_lr_rate multiplicative change per update
+    #   - deadband around target_kl (ignore noise)
+    #   - frozen for kl_lr_cooldown updates after a self-heal rollback
     target_kl: float = 0.0
+    kl_lr_min: float = 0.25
+    kl_lr_max: float = 2.0
+    kl_lr_rate: float = 0.25
+    kl_lr_deadband: float = 0.20
+    kl_lr_cooldown: int = 15
     alpha_rnad: float = 0.12
     outer_reset_steps: int = 0  # 0 = permanent BC anchor; >0 resets rho_base periodically
     pfsp_snapshot_interval: int = 200  # Snapshot interval into PFSP/outer pool when outer_reset_steps=0
@@ -201,6 +210,12 @@ class RNaDConfig:
     max_birkhoff_err: float = 1e-3
     max_p_riichi_legal: float = 0.78
     safe_snapshot_max_p_riichi: float = 0.65
+    # Cumulative behavioral-drift probes. 0 disables. ``bc_kl`` is the only
+    # cheap every-update signal that catches drift from the BC anchor;
+    # ``approx_kl`` only measures the size of one update and can look healthy
+    # while bc_kl grows monotonically. ``p_call_legal`` catches call/meld drift.
+    max_bc_kl: float = 0.0
+    max_p_call_legal: float = 0.0
     riichi_probe_window: int = 5
     riichi_probe_min_samples: int = 160
     max_outer_snapshots: int = 5

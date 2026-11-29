@@ -61,8 +61,10 @@ from mahjong_rl.algo.sovereign_v6 import (
     masked_mean,
     replicate_for_pmap,
     reset_adam_first_moment_only,
+    reset_kl_lr_scale_after_heal,
     set_injected_lr,
     shard_for_pmap,
+    update_kl_lr_scale,
     update_running_rms,
 )
 from mahjong_rl.algo.utility import (
@@ -1631,6 +1633,7 @@ def train_rl_v6(  # noqa: C901
             "steps_since_outer_reset": int(steps_since_outer_reset),
             "healer_lr_scale": float(healer.current_lr_scale),
             "kl_lr_scale": float(kl_lr_scale),
+            "kl_lr_cooldown": int(kl_lr_cooldown),
             "t_cal": float(belief_t_cal),
         }
         saved = _atomic_save_pickle(checkpoint_path, payload)
@@ -1679,6 +1682,17 @@ def train_rl_v6(  # noqa: C901
     t_rl_start = time.perf_counter()
     last_eff_lr: Optional[float] = None
     kl_lr_scale = float(resume_state.get("kl_lr_scale", 1.0)) if resume_state is not None else 1.0
+    kl_lr_cooldown = int(resume_state.get("kl_lr_cooldown", 0)) if resume_state is not None else 0
+    if float(cfg.rnad.target_kl) <= 0.0:
+        kl_lr_scale = 1.0
+        kl_lr_cooldown = 0
+    else:
+        kl_lr_scale = float(np.clip(kl_lr_scale, cfg.rnad.kl_lr_min, cfg.rnad.kl_lr_max))
+        # Never resume a saturated controller on top of a reduced self-heal LR:
+        # 0.25 * 8 = 2x base silently undoes the healing cut.
+        if healer.current_lr_scale < 1.0:
+            kl_lr_scale = min(kl_lr_scale, 1.0)
+            kl_lr_cooldown = max(kl_lr_cooldown, int(cfg.rnad.kl_lr_cooldown))
     # Compare opponent pool members by identity, not by ``id()``: after a deque
     # eviction CPython may reuse the address for a brand-new dict, which would
     # silently install the wrong (evicted) opponent from the stale cache.
@@ -2178,16 +2192,27 @@ def train_rl_v6(  # noqa: C901
         summary["n_call_legal"] = sum_n_call * epoch_scale
 
         # PPO KL-targeted LR controller (opt-in). Applied to the NEXT update;
-        # the current update already ran at ``eff_lr``.
+        # the current update already ran at ``eff_lr``. Bounded/rate-limited so
+        # it cannot wind up, and frozen after a self-heal LR cut.
         if (
             float(cfg.rnad.target_kl) > 0.0
             and (not in_warmup)
             and np.isfinite(summary.get("approx_kl", float("nan")))
         ):
-            _kl = float(summary.get("approx_kl", 0.0))
-            _factor = (float(cfg.rnad.target_kl) / max(_kl, 1e-8)) ** 0.5
-            kl_lr_scale = float(np.clip(kl_lr_scale * _factor, 0.25, 8.0))
-            summary["kl_lr_scale"] = float(kl_lr_scale)
+            if kl_lr_cooldown > 0:
+                kl_lr_cooldown -= 1
+            else:
+                kl_lr_scale = update_kl_lr_scale(
+                    kl_lr_scale,
+                    float(summary.get("approx_kl", 0.0)),
+                    float(cfg.rnad.target_kl),
+                    min_scale=float(cfg.rnad.kl_lr_min),
+                    max_scale=float(cfg.rnad.kl_lr_max),
+                    max_step=float(cfg.rnad.kl_lr_rate),
+                    deadband=float(cfg.rnad.kl_lr_deadband),
+                )
+        summary["kl_lr_scale"] = float(kl_lr_scale)
+        summary["kl_lr_cooldown"] = float(kl_lr_cooldown)
 
         # Oracle readiness gate before unlocking Phase 2 + clear warmup noise from RunningRMS
         if in_warmup and ((upd + 1) >= int(cfg.rnad.warmup_updates)):
@@ -2260,7 +2285,19 @@ def train_rl_v6(  # noqa: C901
                     rms_state = _rep(restored["rms_state"])
                     if use_public and restored.get("params_target_head") is not None:
                         params_target_head = _rep(jax.device_put(restored["params_target_head"]))
-                    last_eff_lr = None
+                # Make the heal visible immediately: the KL controller ran before
+                # this probe and would otherwise re-raise the LR after seeing the
+                # lower post-heal KL.
+                if float(cfg.rnad.target_kl) > 0.0:
+                    kl_lr_scale, kl_lr_cooldown = reset_kl_lr_scale_after_heal(
+                        kl_lr_scale, kl_lr_cooldown, cfg.rnad
+                    )
+                else:
+                    kl_lr_scale = 1.0
+                    kl_lr_cooldown = 0
+                summary["kl_lr_scale"] = float(kl_lr_scale)
+                summary["kl_lr_cooldown"] = float(kl_lr_cooldown)
+                last_eff_lr = None
                 if report.action_taken == "abort":
                     aborted = True
             elif report.healthy and healer.is_snapshot_safe(summary):
@@ -2317,7 +2354,9 @@ def train_rl_v6(  # noqa: C901
                 f"[RL {phase_tag}] upd {upd + 1}/{cfg.num_updates} ({upd_wall_s:.1f}s, {summary['sps']:,.0f} sps) | "
                 f"ora_ce={summary.get('oracle_rank_ce', 0.0):.3f} r2={summary.get('oracle_r2', 0.0):.3f}({summary.get('oracle_r2_late', 0.0):.2f}) "
                 f"adv_m={summary.get('adv_mean', 0.0):+.4f} ent={summary.get('policy_entropy', 0.0):.3f} "
-                f"lr={summary.get('eff_policy_lr', 0.0):.2e} act={summary.get('active_frac', 0.0):.2f} "
+                f"lr={summary.get('eff_policy_lr', 0.0):.2e}"
+                f"(h={healer.current_lr_scale:.2g},kl={kl_lr_scale:.2g}) "
+                f"act={summary.get('active_frac', 0.0):.2f} "
                 f"kl={summary.get('approx_kl', 0.0):.4f} rnad={summary.get('rnad_kl', 0.0):.4f} "
                 f"bc_kl={summary.get('bc_kl', 0.0):.4f} "
                 f"p_rii={summary.get('p_riichi_legal', 0.0):.3f}(n={int(summary.get('n_riichi_legal', 0.0))}) "

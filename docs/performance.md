@@ -706,6 +706,67 @@ Duplicate 1v3 报告序列化、12.7 回测；GPU 上验证了 bootstrap/config 
 **注意**：Notebook 依赖本次工作树中的库改动；在 Kaggle 运行前需要把这些改动
 推到 `v7-correctness`（或把 `MAHJAX_REPO_BRANCH` 指向包含改动的分支）。
 
+### 5.17 2026-11-30 RL 750→1000 崩坏复盘与修复
+
+现象：resume 700 后继续训练，p_call 0.16→0.30、p_riichi_legal→0.95+、
+bc_kl 0.12→0.45、entropy 0.58→0.47，eval meld 18.5%→35.3%、hora 19.1%→16.4%、
+deal 10.7%→12.5%。根因不是评估方差，而是三个问题叠加：
+
+1. **KL controller windup + self-heal 冲突**。`eff_lr = policy_lr *
+   healer_lr_scale * frac * kl_lr_scale`，旧 controller 的 `kl_lr_scale`
+   只 clip 到 `[0.25, 8]` 且无冷却。按用户日志反推：855 时 `healer=0.5`、
+   `eff_lr=2.64e-5` → `kl_scale=1.76`；860 时 `eff_lr=5.75e-5` →
+   `kl_scale=3.83`；970/975 时 `healer=0.25`、`eff_lr=6.0e-5` →
+   `kl_scale=8.0`。即 `0.25 × 8 = 2× base`，self-heal 的降 LR 被完全抵消。
+   最终 1000 checkpoint 实测 `healer_lr_scale=0.25`、`kl_lr_scale=7.34`，
+   乘积 1.84× base；实际 heals 在 history 853/969（日志 854/970）。
+   另外 700 checkpoint 没有 `kl_lr_scale`（旧格式），resume 后 controller
+   从 1.0 冷启动；700 的 `approx_kl` 只有 0.0025，而 target 是 0.01，
+   几轮内就把 LR 从 3e-5 推到约 6e-5，相当于中途改了学习率。
+2. **三个正则项在后期同时归零**。`alpha_rnad_end=0.0`、
+   `entropy_coef_end=0.0`、`shield_lambda_end=0.0`（notebook 硬编码）。
+   progress 0.67→1.0 时 alpha 0.039→0、entropy coef 6.5e-4→0。且 700
+   的 `shield_loss` 精确为 0：shield 只惩罚 BC 概率 <1e-3 的
+   out-of-support 动作，副露/立直都在 support 内，机制上拦不住。
+3. **健康探针监控错指标/阈值过松**。`evaluate_probes` 只看 `approx_kl`、
+   entropy、birkhoff、deck、p_riichi，没有 `bc_kl` 和 `p_call_legal`。
+   `approx_kl` 稳定在 0.01，但它是单步更新幅度，不是相对 BC 的累计漂移；
+   bc_kl 正是在 0.01 的“健康” KL 下从 0.12 涨到 0.45。notebook 又把
+   `max_p_riichi_legal` 硬编码成 0.95（BC 基线已是 0.831）、
+   `safe_snapshot_max_p_riichi=0.90`、`min_policy_entropy=0.05`。
+
+**注意**：`rnad_kl ≈ bc_kl` 不是参考策略坏了。`outer_reset_steps=0` 时
+`params_rho_base` 与 `bc_phase0c.pkl` 逐位相同（实测 max diff 0.0），
+`rho = 0.995*BC + 0.005*U`，所以两个 KL 必然接近；问题是 `alpha_rnad→0`。
+PFSP 也不是真 PFSP：`pfsp_pool` 是 FIFO + 50% BC/50% 均匀采样，没有按
+胜率加权；700 时 pool=4（BC + 280/480/680 快照），老快照各约 12.5%。
+
+修复：
+
+- `update_kl_lr_scale`：deadband ±20%、每轮最多 ±25%、clip 到
+  `[0.25, 2.0]`；`reset_kl_lr_scale_after_heal`：自愈时 `kl_scale=min(1.0)`
+  并冻结 `kl_lr_cooldown=15` 轮；resume 时若 `healer_scale<1` 则 clamp
+  `kl_scale<=1`；`target_kl<=0` 时强制 `kl_scale=1`。
+- Notebook 默认 `RL_TARGET_KL=0.0`（recovery run 保持 0–700 的 3e-5），
+  `alpha_rnad_end=0.03`、`entropy_coef_end=5e-4`、`shield_lambda_end=0.005`。
+- 新增 `max_bc_kl=0.25`、`max_p_call_legal=0.28` 探针（5 轮窗口），
+  `max_p_riichi_legal=0.90`、`safe_snapshot_max_p_riichi=0.86`；
+  snapshot 安全线同时拒绝 `bc_kl > 0.75*max_bc_kl` 与
+  `p_call > 0.9*max_p_call_legal`。
+- 日志 `lr=... (h=...,kl=...)` 直接显示 healer/KL 两个 scale。
+- 回归测试：`tests/test_v7_kl_controller.py`。
+- 用实际 1000 checkpoint 的 history 回放：旧探针在日志 854/970 才触发；
+  新探针在日志 **820** 就由 `bc_kl_win=0.266` / `p_call_win=0.318` 触发。
+
+恢复建议：从 700 的 `rl_resume_state.pkl` 重跑（健康：bc_kl 0.12、
+p_rii 0.831、p_call 0.164、eff_lr 3e-5）；最稳从 250 的 `rl_best.pkl`
+（eval +5.62）。不要从 1000 继续。HF 上的 `rl_resume_state.pkl` 已被
+1000 覆盖；本机 `checkpoints/sovereign_v6/rl_resume_state.pkl` 仍是 700
+（healer=1.0、无 kl_scale）。把它上传到 Kaggle/HF 后，把
+`PREEXISTING_CKPT_DIR` 指向它。Notebook cell 18 现在会在继续训练前检查
+最后一轮 `bc_kl`/`p_call_legal`，不健康时直接报错；只有显式
+`RL_ALLOW_UNHEALTHY_RESUME=True` 才会硬续。
+
 ---
 
 ## 6. 已知剩余优化点（按收益排序）

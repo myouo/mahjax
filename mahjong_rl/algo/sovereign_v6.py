@@ -184,6 +184,57 @@ def linear_schedule(start: float, end: float, progress: float) -> float:
     return float(start + (end - start) * p)
 
 
+def update_kl_lr_scale(
+    current: float,
+    approx_kl: float,
+    target_kl: float,
+    *,
+    min_scale: float = 0.25,
+    max_scale: float = 2.0,
+    max_step: float = 0.25,
+    deadband: float = 0.20,
+) -> float:
+    """Bounded KL-targeted LR multiplier for the NEXT update.
+
+    The old controller multiplied by ``sqrt(target/kl)`` and clipped only to
+    [0.25, 8]. A low-KL update could therefore ratchet the LR to 8x base and
+    keep it there indefinitely; a self-healing 0.25x cut was then canceled by
+    ``0.25 * 8 = 2x base``. This version:
+      - ignores small errors inside ``deadband`` around the target;
+      - limits each update's multiplicative change to +/-``max_step``;
+      - clips the persistent scale to [``min_scale``, ``max_scale``].
+    """
+    if float(target_kl) <= 0.0 or not np.isfinite(float(approx_kl)):
+        return float(current)
+    kl = max(float(approx_kl), 1e-8)
+    target = max(float(target_kl), 1e-8)
+    ratio = kl / target
+    if abs(ratio - 1.0) <= max(float(deadband), 0.0):
+        return float(np.clip(float(current), min_scale, max_scale))
+    factor = float(np.sqrt(target / kl))
+    step = max(float(max_step), 1e-6)
+    factor = float(np.clip(factor, 1.0 / (1.0 + step), 1.0 + step))
+    return float(np.clip(float(current) * factor, min_scale, max_scale))
+
+
+def reset_kl_lr_scale_after_heal(
+    current: float,
+    cooldown: int,
+    cfg: RNaDConfig,
+) -> Tuple[float, int]:
+    """Make a self-healing LR cut effective immediately.
+
+    The KL controller runs before the health probe. Without this reset it sees
+    the lower post-heal KL and immediately raises ``kl_lr_scale`` again. Reset
+    the controller to at most 1x base and freeze it for ``kl_lr_cooldown``
+    updates so the heal can actually be observed.
+    """
+    return (
+        min(float(current), 1.0),
+        max(int(cooldown), int(cfg.kl_lr_cooldown)),
+    )
+
+
 def compute_policy_loss_v6(
     logits: jnp.ndarray,              # (N, 87) current policy logits
     actions: jnp.ndarray,             # (N,) int32
@@ -670,12 +721,22 @@ class SelfHealingManager:
     max_snapshots: int = 3
     snapshots: Deque[Dict[str, Any]] = field(init=False)
     riichi_window: Deque[Tuple[float, float]] = field(init=False)
+    bc_kl_window: Deque[float] = field(init=False)
+    p_call_window: Deque[Tuple[float, float]] = field(init=False)
     consecutive_heals: int = 0
     current_lr_scale: float = 1.0
 
     def __post_init__(self) -> None:
         self.snapshots = deque(maxlen=max(1, int(self.max_snapshots)))
-        self.riichi_window = deque(maxlen=max(1, int(self.cfg.riichi_probe_window)))
+        win = max(1, int(self.cfg.riichi_probe_window))
+        self.riichi_window = deque(maxlen=win)
+        self.bc_kl_window = deque(maxlen=win)
+        self.p_call_window = deque(maxlen=win)
+
+    def _clear_windows(self) -> None:
+        self.riichi_window.clear()
+        self.bc_kl_window.clear()
+        self.p_call_window.clear()
 
     def save_checkpoint(self, step: int, payload: Dict[str, Any], *, to_host: bool = True) -> None:
         """Snapshot the current iterate for rollback.
@@ -690,7 +751,7 @@ class SelfHealingManager:
             {"step": step, "payload": jax.device_get(payload) if to_host else payload}
         )
         self.consecutive_heals = 0
-        self.riichi_window.clear()
+        self._clear_windows()
 
     def evaluate_probes(
         self,
@@ -724,6 +785,36 @@ class SelfHealingManager:
                     f"p_riichi_legal_win={win_p:.3f}(curr={p_r:.3f},n={int(win_n)})>{self.cfg.max_p_riichi_legal}"
                 )
 
+        # Cumulative drift from the BC anchor. ``approx_kl`` can stay at target
+        # while bc_kl grows monotonically over hundreds of updates.
+        if float(self.cfg.max_bc_kl) > 0.0 and "bc_kl" in metrics:
+            bc_kl = float(metrics["bc_kl"])
+            self.bc_kl_window.append(bc_kl)
+            win_bc = sum(self.bc_kl_window) / max(len(self.bc_kl_window), 1)
+            if win_bc > float(self.cfg.max_bc_kl) and bc_kl > float(self.cfg.max_bc_kl):
+                reasons.append(
+                    f"bc_kl_win={win_bc:.3f}(curr={bc_kl:.3f})>{self.cfg.max_bc_kl}"
+                )
+
+        # Call/meld-rate drift. This is the earliest behavioral symptom of the
+        # BC anchor being lost, and was previously invisible to every probe.
+        if float(self.cfg.max_p_call_legal) > 0.0 and "p_call_legal" in metrics:
+            n_c = float(metrics.get("n_call_legal", 0.0))
+            p_c = float(metrics["p_call_legal"])
+            if n_c > 0.0:
+                self.p_call_window.append((p_c * n_c, n_c))
+                win_n = sum(x[1] for x in self.p_call_window)
+                win_p = sum(x[0] for x in self.p_call_window) / max(win_n, 1e-8)
+                if (
+                    win_n >= float(self.cfg.riichi_probe_min_samples)
+                    and win_p > float(self.cfg.max_p_call_legal)
+                    and p_c > float(self.cfg.max_p_call_legal)
+                ):
+                    reasons.append(
+                        f"p_call_legal_win={win_p:.3f}(curr={p_c:.3f},n={int(win_n)})"
+                        f">{self.cfg.max_p_call_legal}"
+                    )
+
         if not reasons:
             self.consecutive_heals = 0
             return HealthReport(healthy=True)
@@ -741,6 +832,21 @@ class SelfHealingManager:
             return False
         if float(metrics.get("policy_entropy", 1.0)) < float(self.cfg.min_policy_entropy) + 0.05:
             return False
+        if float(self.cfg.max_bc_kl) > 0.0 and "bc_kl" in metrics:
+            if float(metrics["bc_kl"]) > 0.75 * float(self.cfg.max_bc_kl):
+                return False
+            if self.bc_kl_window:
+                win_bc = sum(self.bc_kl_window) / max(len(self.bc_kl_window), 1)
+                if win_bc > 0.75 * float(self.cfg.max_bc_kl):
+                    return False
+        if float(self.cfg.max_p_call_legal) > 0.0 and "p_call_legal" in metrics:
+            if float(metrics["p_call_legal"]) > 0.9 * float(self.cfg.max_p_call_legal):
+                return False
+            if self.p_call_window:
+                win_n = sum(x[1] for x in self.p_call_window)
+                win_p = sum(x[0] for x in self.p_call_window) / max(win_n, 1e-8)
+                if win_p > 0.9 * float(self.cfg.max_p_call_legal):
+                    return False
         if "p_riichi_legal" in metrics and float(metrics.get("n_riichi_legal", 0.0)) > 0.0:
             p_r = float(metrics["p_riichi_legal"])
             if p_r > float(self.cfg.safe_snapshot_max_p_riichi):
@@ -755,6 +861,6 @@ class SelfHealingManager:
     def restore_latest(self) -> Optional[Dict[str, Any]]:
         if not self.snapshots:
             return None
-        self.riichi_window.clear()
+        self._clear_windows()
         snap = self.snapshots[-1]
         return jax.device_put(snap["payload"])

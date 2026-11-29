@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence
 import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from numpy.lib.format import read_array_header_1_0, read_array_header_2_0, read_magic
 
@@ -490,19 +490,25 @@ def download_checkpoints_from_hf(
     *,
     token: Optional[str] = None,
     secret_name: str = "HF_TOKEN",
+    allow_patterns: Optional[List[str]] = None,
 ) -> List[Path]:
-    """Download Sovereign-Mahjong V6 checkpoints from a HF Model repo into `local_dir`."""
+    """Download Sovereign-Mahjong V6 checkpoints from a HF Model repo into `local_dir`.
+
+    ``allow_patterns`` lets a fresh RL run pull only the Phase-0 checkpoints
+    (BC/Belief/GRP) so it does not inherit the previous run's RL state.
+    """
     from huggingface_hub import snapshot_download
 
     dst = Path(local_dir)
     dst.mkdir(parents=True, exist_ok=True)
     tok = resolve_hf_token(token=token, secret_name=secret_name)
+    patterns = allow_patterns or ["*.pkl", "*.json", "*.png", "*.md"]
     print(f"[HF Download Models] https://huggingface.co/{repo_id} -> {dst} ...")
     snapshot_download(
         repo_id=repo_id,
         repo_type="model",
         local_dir=str(dst),
-        allow_patterns=["*.pkl", "*.json", "*.png", "*.md"],
+        allow_patterns=patterns,
         token=tok,
     )
     files = sorted(p for p in dst.iterdir() if p.is_file() and not p.name.startswith("."))

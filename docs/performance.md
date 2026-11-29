@@ -758,13 +758,22 @@ PFSP 也不是真 PFSP：`pfsp_pool` 是 FIFO + 50% BC/50% 均匀采样，没有
 - 用实际 1000 checkpoint 的 history 回放：旧探针在日志 854/970 才触发；
   新探针在日志 **820** 就由 `bc_kl_win=0.266` / `p_call_win=0.318` 触发。
 
-恢复建议：从 700 的 `rl_resume_state.pkl` 重跑（健康：bc_kl 0.12、
-p_rii 0.831、p_call 0.164、eff_lr 3e-5）；最稳从 250 的 `rl_best.pkl`
-（eval +5.62）。不要从 1000 继续。HF 上的 `rl_resume_state.pkl` 已被
-1000 覆盖；本机 `checkpoints/sovereign_v6/rl_resume_state.pkl` 仍是 700
-（healer=1.0、无 kl_scale）。把它上传到 Kaggle/HF 后，把
-`PREEXISTING_CKPT_DIR` 指向它。Notebook cell 18 现在会在继续训练前检查
-最后一轮 `bc_kl`/`p_call_legal`，不健康时直接报错；只有显式
+恢复方案（2026-11-30 决定）：不再从 700/1000 续训，而是**从 BC 的
+update 0 重跑一个独立的 run2**，旧 run 完整保留。理由：0–700 的
+`bc_kl` 一直在 0.12 附近，说明 BC 起点和前半程 RL 是健康的；从 700
+续训仍带着已经 windup 的 controller 历史和 0.257 的 bc_kl，而从零开始
+能用新的 `RL_TARGET_KL=0` + 正则 floor + 探针配置验证是否收敛得更好。
+Notebook 默认已切到 run2（`RUN_NAME=sovereign_v6_run2`、
+`RL_FRESH_START=True`、`HF_UPLOAD_REPO=...-run2`、
+`HF_CKPT_SOURCE_REPO=...` 只拉 Phase-0）。`RL_FRESH_START` 只忽略旧
+run 的 RL state；run2 自己写出的 checkpoint 仍会续训，kernel 重启不丢
+进度。run2 产生 checkpoint 后，把 `RL_FRESH_START=False`、
+`HF_CKPT_SOURCE_REPO=""` 即可正常续训 run2。旧 run 的健康参考点：
+本机 `checkpoints/sovereign_v6/rl_resume_state.pkl` 是 700（healer=1.0、
+无 kl_scale；bc_kl 0.12、p_rii 0.831、p_call 0.164、eff_lr 3e-5），
+250 的 `rl_best.pkl` eval +5.62。HF 上旧的 `rl_resume_state.pkl` 已被
+1000 覆盖。Notebook cell 18 仍会在继续训练前检查最后一轮
+`bc_kl`/`p_call_legal`，不健康时直接报错；只有显式
 `RL_ALLOW_UNHEALTHY_RESUME=True` 才会硬续。
 
 ---

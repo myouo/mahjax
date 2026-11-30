@@ -268,7 +268,7 @@ def download_phase0_shards(
 
 
 class Phase0HFUploader:
-    """Periodically uploads changed bundle files while the training subprocess runs."""
+    """Periodically uploads changed bundle files while training runs in the same process."""
 
     def __init__(self, cfg: "Phase0RunConfig", *, token: Optional[str] = None, interval_sec: Optional[float] = None):
         self.cfg = cfg

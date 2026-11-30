@@ -1,17 +1,16 @@
 """Notebook-facing orchestration for ACH Phase 0.
 
 The notebook should stay a thin, reviewable sequence of calls. Command
-construction, subprocess streaming, manifest parsing, gate rendering, and
+construction, in-process CLI dispatch, manifest parsing, gate rendering, and
 history plotting all live here so they can be tested and changed without
 editing notebook JSON.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
-import os
 import shlex
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -205,28 +204,29 @@ def print_environment() -> Dict[str, Any]:
     return snapshot
 
 
-def _run(command: Sequence[str], *, cwd: Path, dry_run: bool = False) -> None:
-    printable = shlex.join([str(c) for c in command])
-    print(f"$ {printable}", flush=True)
+def _module_args(argv: Sequence[str]) -> List[str]:
+    """Strip the ``python -m <module>`` prefix from a config-built CLI argv."""
+    return [str(x) for x in argv[3:]]
+
+
+def _run_module(module: str, argv: Sequence[str], *, dry_run: bool = False) -> None:
+    """Run an ACH CLI entrypoint in this process.
+
+    The notebook kernel owns the accelerator (the V7 notebooks train in-kernel
+    too), and libtpu is exclusive: a subprocess cannot initialize it while the
+    kernel holds it. Running in-process keeps resume/checkpointing unchanged.
+    """
+    command = [sys.executable, "-m", module, *[str(a) for a in argv]]
+    print(f"$ {shlex.join(command)}", flush=True)
     if dry_run:
         return
-    env = dict(os.environ)
-    env.setdefault("PYTHONUNBUFFERED", "1")
-    proc = subprocess.Popen(
-        [str(c) for c in command],
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        print(line, end="")
-    returncode = proc.wait()
-    if returncode != 0:
-        raise CommandFailed(command, returncode)
+    entry = importlib.import_module(module)
+    try:
+        entry.main([str(a) for a in argv])
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        if code:
+            raise CommandFailed(command, code) from exc
 
 
 def _load_json(path: Path) -> Optional[Dict[str, Any]]:
@@ -286,7 +286,7 @@ def prepare_phase0_data(
         from ach.hf_sync import restore_phase0_shards_from_hf
 
         restored = bool(restore_phase0_shards_from_hf(cfg))
-    _run(cfg.prepare_argv(), cwd=cfg.repo_dir, dry_run=dry_run)
+    _run_module("ach.prepare_tenhou", _module_args(cfg.prepare_argv()), dry_run=dry_run)
     if dry_run:
         return {}
     manifest = _load_json(cfg.shard_dir / "manifest.json")
@@ -469,7 +469,7 @@ def train_phase0_pipeline(
 
     failed: Optional[CommandFailed] = None
     try:
-        _run(cfg.train_argv(), cwd=cfg.repo_dir, dry_run=dry_run)
+        _run_module("ach.run_phase0", _module_args(cfg.train_argv()), dry_run=dry_run)
     except CommandFailed as exc:
         failed = exc
 

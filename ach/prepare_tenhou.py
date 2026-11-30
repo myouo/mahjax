@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from typing import Optional, Sequence
 
 from ach.real_data import (
     DEFAULT_MAX_EVENTS_PER_ROUND,
@@ -34,7 +35,7 @@ from ach.real_data import (
 from mahjong_rl.jax_runtime import enable_persistent_compilation_cache
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Prepare ACH Phase 0 shards from real Tenhou Houou logs")
     parser.add_argument("--years", type=int, nargs="+", default=list(DEFAULT_YEARS))
     parser.add_argument("--data-dir", type=str, default="data/tenhou_houou")
@@ -64,7 +65,7 @@ def main() -> None:
     parser.add_argument("--download", dest="download", action="store_true", default=True)
     parser.add_argument("--no-download", dest="download", action="store_false")
     parser.add_argument("--force", action="store_true", help="Discard existing shards and reconvert")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     enable_persistent_compilation_cache()
     years = [int(y) for y in args.years]

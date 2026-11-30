@@ -43,6 +43,18 @@ def _ensure_python_packages() -> None:
     # Editable install without touching JAX: Colab's TPU wheel must stay intact.
     _pip_install("-e", str(_REPO_ROOT), no_deps=True)
 
+    # The kernel imports ``ach`` from the working tree directly. The editable
+    # install is not visible to an interpreter that predates it (.pth files are
+    # read at startup only), and a git update can leave stale modules behind.
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+    for name in [
+        m
+        for m in list(sys.modules)
+        if m == "ach" or m.startswith("ach.") or m == "mahjong_rl" or m.startswith("mahjong_rl.")
+    ]:
+        del sys.modules[name]
+
     missing: list[str] = []
     for package, minimum in _MIN_VERSIONS.items():
         installed = _installed_version(package)
@@ -75,10 +87,17 @@ def _check_runtime() -> None:
 
     print(f"python={sys.version.split()[0]}")
     print(f"jax={jax.__version__}")
-    print(f"devices={jax.devices()}")
     for package in ("flax", "optax", "huggingface_hub", "pyarrow", "zstandard", "matplotlib"):
         print(f"{package}={_installed_version(package)}")
-    if jax.devices()[0].platform != "tpu":
+    try:
+        devices = jax.devices()
+    except Exception as exc:  # libtpu is exclusive; the notebook kernel may already own the TPU
+        print(f"[warn] jax.devices() unavailable in this setup process: {exc}")
+        print("[warn] Expected when this script runs in its own process while the notebook kernel owns the TPU.")
+        print("[warn] Setup still succeeded; run the notebook cell so JAX initializes inside the kernel.")
+        return
+    print(f"devices={devices}")
+    if not devices or devices[0].platform != "tpu":
         print("[warn] JAX is not running on TPU; the notebook will still import, but full training is TPU-scale.")
 
 

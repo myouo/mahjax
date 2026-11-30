@@ -6,7 +6,7 @@ import argparse
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import List
+from typing import List, Optional, Sequence
 
 import numpy as np
 
@@ -27,7 +27,7 @@ def _collect_shards(shard_dir: Path) -> List[Path]:
     return npz + mm
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Sovereign-Next (ACH) Phase 0 Training & Pass-Gate Runner")
     parser.add_argument("--train-dir", type=Path, default=None, help="Directory with pre-built train shards")
     parser.add_argument("--val-dir", type=Path, default=None, help="Directory with pre-built val shards")
@@ -62,7 +62,7 @@ def main() -> None:
         help="Exit nonzero unless the four-dimensional Phase 0 pass gate is fully green",
     )
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     enable_persistent_compilation_cache()
 

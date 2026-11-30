@@ -90,10 +90,22 @@ class Phase0RunConfig:
         return cls(**defaults)
 
     def __post_init__(self) -> None:
-        for name in ("repo_dir", "data_dir", "shard_dir", "out_dir"):
-            object.__setattr__(self, name, Path(getattr(self, name)))
+        repo = Path(self.repo_dir)
+        if not repo.is_absolute():
+            repo = Path.cwd() / repo
+        object.__setattr__(self, "repo_dir", repo)
+        for name in ("data_dir", "shard_dir", "out_dir"):
+            path = Path(getattr(self, name))
+            if not path.is_absolute():
+                # The pipeline used to run with cwd=repo_dir; keep relative paths
+                # anchored there now that it runs inside the notebook kernel.
+                path = repo / path
+            object.__setattr__(self, name, path)
         if self.v6_checkpoint_dir is not None:
-            object.__setattr__(self, "v6_checkpoint_dir", Path(self.v6_checkpoint_dir))
+            path = Path(self.v6_checkpoint_dir)
+            if not path.is_absolute():
+                path = repo / path
+            object.__setattr__(self, "v6_checkpoint_dir", path)
         for name in ("hf_repo", "hf_shard_repo"):
             value = getattr(self, name)
             object.__setattr__(self, name, (str(value).strip() or None) if value else None)
@@ -224,7 +236,8 @@ def _run_module(module: str, argv: Sequence[str], *, dry_run: bool = False) -> N
     try:
         entry.main([str(a) for a in argv])
     except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 1
+        # ``sys.exit()``/SystemExit(None) means success; a string code means 1.
+        code = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
         if code:
             raise CommandFailed(command, code) from exc
 
@@ -472,6 +485,13 @@ def train_phase0_pipeline(
         _run_module("ach.run_phase0", _module_args(cfg.train_argv()), dry_run=dry_run)
     except CommandFailed as exc:
         failed = exc
+    except BaseException:
+        # In-process execution surfaces the trainer's own exception instead of a
+        # nonzero child exit. Stop the background uploader before propagating it,
+        # exactly as the subprocess path did via CommandFailed.
+        if uploader is not None:
+            uploader.stop()
+        raise
 
     if uploader is not None:
         stopped = uploader.stop()

@@ -297,3 +297,36 @@ def test_compressed_shard_roundtrip(tmp_path: Path) -> None:
     loaded = load_shard(path)
     assert np.array_equal(loaded["action_id"], arrays["action_id"])
     assert np.array_equal(loaded["game_id"], arrays["game_id"])
+
+
+def test_compile_oom_retry_halves_batch() -> None:
+    from ach.real_data import _build_split_with_oom_retry
+
+    calls = []
+
+    def build(batch: int) -> Dict[str, Any]:
+        calls.append(batch)
+        if batch > 8:
+            raise RuntimeError(
+                "RESOURCE_EXHAUSTED: E1000: CompileTimeHbmOom: Ran out of memory on HBM, the total "
+                "memory required for HLO temporaries (60.80G) exceeds available HBM (15.75G)."
+            )
+        return {"batch": batch}
+
+    result = _build_split_with_oom_retry("train", build, round_batch_size=64, verbose=False)
+    assert result == {"batch": 8}
+    assert calls == [64, 32, 16, 8]
+
+
+def test_non_oom_errors_are_not_retried() -> None:
+    from ach.real_data import _build_split_with_oom_retry
+
+    calls = []
+
+    def build(batch: int) -> Dict[str, Any]:
+        calls.append(batch)
+        raise ValueError("bad shard")
+
+    with pytest.raises(ValueError, match="bad shard"):
+        _build_split_with_oom_retry("train", build, round_batch_size=64, verbose=False)
+    assert calls == [64]

@@ -32,7 +32,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -1088,6 +1088,61 @@ def _selection_fingerprint(
     return h.hexdigest()
 
 
+def _tenhou_producer(
+    q: "queue.Queue[Optional[GameBatch]]",
+    refs: Sequence[TenhouRef],
+    *,
+    start: int,
+    global_batch: int,
+    max_events_per_round: int,
+    cancel: threading.Event,
+    errors: List[BaseException],
+    verbose: bool,
+) -> None:
+    """Parse games in a background thread and feed replay batches to the consumer."""
+    try:
+        with TenhouReader(verbose=verbose) as reader:
+            for batch in _job_batches(
+                refs,
+                reader,
+                start_ref_index=start,
+                global_batch=global_batch,
+                max_events_per_round=max_events_per_round,
+                verbose=verbose,
+            ):
+                if cancel.is_set():
+                    return
+                q.put(batch)
+    except BaseException as exc:  # propagate to the consumer
+        errors.append(exc)
+    finally:
+        # The sentinel must reach the consumer on the success path; if the run is
+        # being cancelled the consumer is already gone, so do not block forever.
+        while True:
+            try:
+                q.put(None, timeout=0.5)
+                break
+            except queue.Full:
+                if cancel.is_set():
+                    break
+
+
+def _stop_producer(
+    q: "queue.Queue[Optional[GameBatch]]",
+    thread: threading.Thread,
+    cancel: threading.Event,
+) -> None:
+    """Unblock a producer waiting on a full queue, then join it."""
+    cancel.set()
+    deadline = time.monotonic() + 30.0
+    while thread.is_alive() and time.monotonic() < deadline:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            time.sleep(0.01)
+    thread.join(timeout=1.0)
+
+
 def build_phase0_shards_from_tenhou_refs(
     refs: Sequence[TenhouRef],
     out_dir: Path | str,
@@ -1144,24 +1199,20 @@ def build_phase0_shards_from_tenhou_refs(
     parse_stats_by_ref: Dict[int, Tuple[int, int]] = {}
     round_stats_by_gid: Dict[int, List[int]] = {}
 
-    def _producer() -> None:
-        try:
-            with TenhouReader(verbose=verbose) as reader:
-                for batch in _job_batches(
-                    refs,
-                    reader,
-                    start_ref_index=start,
-                    global_batch=global_batch,
-                    max_events_per_round=max_events_per_round,
-                    verbose=verbose,
-                ):
-                    q.put(batch)
-        except BaseException as exc:  # propagate to the consumer
-            producer_error.append(exc)
-        finally:
-            q.put(None)
-
-    thread = threading.Thread(target=_producer, daemon=True)
+    cancel = threading.Event()
+    thread = threading.Thread(
+        target=_tenhou_producer,
+        args=(q, refs),
+        kwargs={
+            "start": start,
+            "global_batch": global_batch,
+            "max_events_per_round": max_events_per_round,
+            "cancel": cancel,
+            "errors": producer_error,
+            "verbose": verbose,
+        },
+        daemon=True,
+    )
     thread.start()
     if verbose:
         print(
@@ -1214,7 +1265,9 @@ def build_phase0_shards_from_tenhou_refs(
                 round_stats_by_gid=round_stats_by_gid,
             )
     finally:
-        thread.join(timeout=1.0)
+        # A failed conversion (e.g. compile OOM) must not leak the producer; it is
+        # a daemon thread and in-process runs outlive it.
+        _stop_producer(q, thread, cancel)
     if producer_error:
         raise producer_error[0]
     if pending.game_id is not None:
@@ -1232,6 +1285,40 @@ def build_phase0_shards_from_tenhou_refs(
             f"< {min_clean_rate:.4f}; inspect desync rounds before training."
         )
     return result
+
+
+def _is_compile_oom(exc: BaseException) -> bool:
+    """True for XLA's compile-time HBM exhaustion (TPU E1000 / device OOM)."""
+    message = str(exc)
+    return (
+        isinstance(exc, Exception)
+        and "RESOURCE_EXHAUSTED" in message
+        and ("memory" in message.lower() or "oom" in message.lower())
+    )
+
+
+def _build_split_with_oom_retry(
+    split: str,
+    build: Callable[[int], Dict[str, Any]],
+    *,
+    round_batch_size: int,
+    verbose: bool,
+) -> Dict[str, Any]:
+    """Halve the replay batch until XLA can compile it on this device."""
+    batch = max(1, int(round_batch_size))
+    while True:
+        try:
+            return build(batch)
+        except Exception as exc:
+            if batch <= 1 or not _is_compile_oom(exc):
+                raise
+            smaller = max(1, batch // 2)
+            if verbose:
+                print(
+                    f"[Tenhou:{split}] compile OOM at round_batch_size={batch}; retrying with {smaller}",
+                    flush=True,
+                )
+            batch = smaller
 
 
 def build_phase0_shards_from_tenhou(
@@ -1265,36 +1352,35 @@ def build_phase0_shards_from_tenhou(
             flush=True,
         )
     root = Path(out_dir)
-    train = build_phase0_shards_from_tenhou_refs(
-        train_refs,
-        root / "train",
-        split="train",
+
+    def _build(refs: Sequence[TenhouRef], split_dir: Path, split: str, batch: int) -> Dict[str, Any]:
+        return build_phase0_shards_from_tenhou_refs(
+            refs,
+            split_dir,
+            split=split,
+            round_batch_size=batch,
+            max_steps_per_round=max_steps_per_round,
+            max_events_per_round=max_events_per_round,
+            shard_size=shard_size,
+            shard_format=shard_format,
+            compress=compress,
+            compresslevel=compresslevel,
+            use_pmap=use_pmap,
+            resume=resume,
+            min_clean_rate=min_clean_rate,
+            verbose=verbose,
+        )
+
+    train = _build_split_with_oom_retry(
+        "train",
+        lambda batch: _build(train_refs, root / "train", "train", batch),
         round_batch_size=round_batch_size,
-        max_steps_per_round=max_steps_per_round,
-        max_events_per_round=max_events_per_round,
-        shard_size=shard_size,
-        shard_format=shard_format,
-        compress=compress,
-        compresslevel=compresslevel,
-        use_pmap=use_pmap,
-        resume=resume,
-        min_clean_rate=min_clean_rate,
         verbose=verbose,
     )
-    val = build_phase0_shards_from_tenhou_refs(
-        val_refs,
-        root / "val",
-        split="val",
+    val = _build_split_with_oom_retry(
+        "val",
+        lambda batch: _build(val_refs, root / "val", "val", batch),
         round_batch_size=round_batch_size,
-        max_steps_per_round=max_steps_per_round,
-        max_events_per_round=max_events_per_round,
-        shard_size=shard_size,
-        shard_format=shard_format,
-        compress=compress,
-        compresslevel=compresslevel,
-        use_pmap=use_pmap,
-        resume=resume,
-        min_clean_rate=min_clean_rate,
         verbose=verbose,
     )
     assert_disjoint_game_ids(train["shards_written"], val["shards_written"])

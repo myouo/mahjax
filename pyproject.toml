@@ -35,6 +35,13 @@ rl = [
     "optax>=0.2.4",
     "tqdm>=4.66.0",
 ]
+tenhou = [
+    "pyarrow>=15",  # the shared MJAI -> V6 deck-reconstruction module imports pyarrow
+    "zstandard>=0.23",  # .mjai.json.zst yearly 鳳凰卓 archives
+]
+hf = [
+    "huggingface_hub>=0.23",  # optional Phase 0 bundle / shard sync to Hugging Face Hub
+]
 
 [project.urls]
 "Documentation" = "https://nissymori.github.io/mahjax/"
@@ -45,7 +52,7 @@ version = { attr = "mahjax.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["mahjax*", "mahjong_rl*"]
+include = ["mahjax*", "mahjong_rl*", "ach*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.svg", "*/*.svg"]

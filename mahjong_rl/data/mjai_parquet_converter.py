@@ -21,21 +21,21 @@ Architecture: Pipelined Multi-GPU Hybrid Engine
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import queue
 import threading
 import time
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
 import zipfile
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.lib.format import read_array_header_1_0, read_array_header_2_0, read_magic, write_array
 import pyarrow.parquet as pq
+from numpy.lib.format import read_array_header_1_0, read_array_header_2_0, read_magic, write_array
 
 import mahjax
 from mahjax.common.action import Action
@@ -331,6 +331,21 @@ def parse_mjai_game_to_rounds(
 ) -> List[ParsedRound]:
     """Parse one MJAI JSONL game string into exact `ParsedRound` entries."""
     events = [json.loads(line) for line in events_str.splitlines() if line.strip()]
+    return parse_mjai_events_to_rounds(events, max_events_per_round=max_events_per_round)
+
+
+def parse_mjai_events_to_rounds(
+    events: Sequence[dict],
+    max_events_per_round: int = 112,
+) -> List[ParsedRound]:
+    """Parse already-decoded MJAI events into exact `ParsedRound` entries.
+
+    Real Tenhou logs have no `start_game.mahjax.seed`, so they cannot go through
+    `mahjax.ui.mjai.decode_steps`.  The converter reconstructs each kyoku's full
+    136-tile wall from the deal, draws, dora markers and ura markers instead;
+    this entry point lets the ACH real-data builder feed decoded MJAI events to
+    that same reconstruction without re-serialising them as JSONL.
+    """
     kyoku_slices: List[List[dict]] = []
     cur: List[dict] = []
     for ev in events:

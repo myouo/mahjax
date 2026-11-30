@@ -6,6 +6,7 @@ converter's seat-order tie-break, and the stricter resume validation.
 
 from __future__ import annotations
 
+import importlib.resources as resources
 import json
 
 import jax
@@ -14,9 +15,20 @@ import numpy as np
 import pytest
 
 import mahjax
+import mahjax.common.logic as logic
+from mahjax.common.action import Action
 from mahjax.common.hand import Hand
-from mahjax.common.logic import _prepare_next_round_assets, _step_with_prepared
+from mahjax.common.logic import (
+    CURRENT_TILE,
+    NEXT_DRAW,
+    _prepare_next_round_assets,
+    _replace_state,
+    _riichi,
+    _step_with_prepared,
+    _yaku_lookahead,
+)
 from mahjax.common.shanten import Shanten
+from mahjax.common.tile import Tile
 from mahjong_rl.data.mjai_parquet_converter import parse_mjai_game_to_rounds
 from mahjong_rl.trainers.train_rl import _validate_resume_tree
 
@@ -35,9 +47,7 @@ def test_step_with_prepared_deal_is_state_independent():
     action = jnp.argmax(state.legal_action_mask, axis=-1).astype(jnp.int32)
     key = jax.random.PRNGKey(1)
 
-    stepped, prepared = _step_with_prepared(
-        state, action, key, env.game_config, "auto"
-    )
+    stepped, prepared = _step_with_prepared(state, action, key, env.game_config, "auto")
     recomputed = _prepare_next_round_assets(stepped, key, env.game_config)
     for a, b in zip(jax.tree_util.tree_leaves(prepared), jax.tree_util.tree_leaves(recomputed)):
         assert np.array_equal(np.asarray(a), np.asarray(b))
@@ -58,9 +68,7 @@ def _old_detailed_discard(hand):
 
 
 def _old_can_riichi(hand):
-    return jax.vmap(lambda i: (hand[i] != 0) & Hand.is_tenpai(Hand.sub(hand, i)))(
-        jnp.arange(hand.shape[0])
-    ).any()
+    return jax.vmap(lambda i: (hand[i] != 0) & Hand.is_tenpai(Hand.sub(hand, i)))(jnp.arange(hand.shape[0])).any()
 
 
 def _old_detailed_discard_shanten(hand):
@@ -149,6 +157,7 @@ def test_resume_validation_rejects_dtype_and_structure_mismatch(tmp_path):
             tmp_path / "bad_tree.pkl",
         )
 
+
 def test_auto_skip_forced_matches_manual_loop():
     """Auto-skip must equal applying the single legal action repeatedly.
 
@@ -157,9 +166,7 @@ def test_auto_skip_forced_matches_manual_loop():
     the same key schedule.
     """
     base = mahjax.make("red_4p", round_mode="half", observe_type="dict", round_end="auto")
-    auto = mahjax.make(
-        "red_4p", round_mode="half", observe_type="dict", round_end="auto", auto_skip_forced=True
-    )
+    auto = mahjax.make("red_4p", round_mode="half", observe_type="dict", round_end="auto", auto_skip_forced=True)
     step_base = jax.jit(base.step)
     step_auto = jax.jit(auto.step)
     state = base.init(jax.random.PRNGKey(0))
@@ -194,3 +201,159 @@ def test_auto_skip_forced_matches_manual_loop():
         checked += 1
     assert checked > 20
 
+
+def test_packed_shanten_cache_matches_shipped_table():
+    """``load_shanten_cache`` must reproduce the shipped (N, 9) table exactly."""
+    with resources.as_file(resources.files("mahjax._src.cache").joinpath("shanten_cache.npz")) as path:
+        with np.load(path, allow_pickle=False) as data:
+            raw = np.asarray(data["data"], dtype=np.uint32)
+    packed = np.asarray(Shanten.CACHE)
+    assert packed.shape == (raw.shape[0],)
+    for col in range(9):
+        np.testing.assert_array_equal((packed >> np.uint32(2 * col)) & np.uint32(3), raw[:, col])
+
+
+def test_narrow_yaku_lookahead_matches_full_table():
+    """The four live lanes must equal the full (players, 2) judge table.
+
+    ``_discard`` reads every seat's RON column (except the discarder's) and the
+    next seat's TSUMO column; ``_kan`` reads every other seat's RON column and
+    the kanner's TSUMO column. Everything else the narrow path leaves zero must
+    really be unused — the end-to-end test below checks that no engine path
+    consumes it.
+    """
+    for env_id in ("red_4p", "red_3p"):
+        env = mahjax.make(env_id, round_mode="east")
+        state = jax.device_get(env.init(jax.random.PRNGKey(0)))
+        n = int(state.constants.NUM_PLAYERS)
+        red = env.game_config.use_red_fives
+        for c_p in range(n):
+            next_seat = (c_p + 1) % n
+            for tile, next_tile in ((0, 1), (4, 35), (33, 34), (30, 31)):
+                full = _yaku_lookahead(state, jnp.int32(tile), jnp.int32(next_tile), use_red_fives=red)
+                # (tsumo_player, ron_exclude): the _discard and _kan arguments.
+                for tsumo, exclude in ((next_seat, c_p), (c_p, c_p)):
+                    narrow = _yaku_lookahead(
+                        state,
+                        jnp.int32(tile),
+                        jnp.int32(next_tile),
+                        use_red_fives=red,
+                        tsumo_player=jnp.int32(tsumo),
+                        ron_exclude=jnp.int32(exclude),
+                    )
+                    for f, got in zip(full, narrow):
+                        f = np.asarray(f)
+                        got = np.asarray(got)
+                        ron = f[:, CURRENT_TILE].copy()
+                        ron[exclude] = 0
+                        np.testing.assert_array_equal(got[:, CURRENT_TILE], ron)
+                        tsumo_col = np.zeros_like(f[:, NEXT_DRAW])
+                        tsumo_col[tsumo] = f[tsumo, NEXT_DRAW]
+                        np.testing.assert_array_equal(got[:, NEXT_DRAW], tsumo_col)
+
+
+def _reference_riichi(state):
+    """Upstream ``_riichi``: scan every id (34/37), not just the top 14 counts."""
+    c_p = state.current_player
+    discard_candidates = jax.vmap(Hand.is_tenpai)(
+        jax.vmap(Hand.sub, in_axes=(None, 0))(state.players.hand_with_red[c_p], jnp.arange(Tile.NUM_TILE_TYPE_WITH_RED))
+    )
+    legal = discard_candidates & (state.players.hand_with_red[c_p] > 0)
+    player_mask = state.constants.ZERO_MASK_1D.at[: Tile.NUM_TILE_TYPE_WITH_RED].set(legal)
+    player_mask = player_mask.at[state.round_state.last_draw].set(
+        (state.players.hand_with_red[c_p, state.round_state.last_draw] >= 2) & legal[state.round_state.last_draw]
+    )
+    player_mask = player_mask.at[Action.TSUMOGIRI].set(legal[state.round_state.last_draw])
+    return _replace_state(
+        state,
+        legal_action_mask=state.players.legal_action_mask.at[c_p].set(player_mask),
+        riichi_declared=state.players.riichi_declared.at[c_p].set(True),
+        draw_next=False,
+    )
+
+
+def test_riichi_top14_discard_candidates_match_full_scan():
+    for env_id in ("red_4p", "red_3p"):
+        env = mahjax.make(env_id, round_mode="east")
+        state = env.init(jax.random.PRNGKey(0))
+        got = _riichi(state)
+        expected = _reference_riichi(state)
+        np.testing.assert_array_equal(np.asarray(got.legal_action_mask), np.asarray(expected.legal_action_mask))
+        np.testing.assert_array_equal(
+            np.asarray(got.players.riichi_declared),
+            np.asarray(expected.players.riichi_declared),
+        )
+
+
+_DEAD_LOOKAHEAD = ("players.has_yaku", "players.fan", "players.fu")
+
+
+def _assert_same_except_dead_lookahead(a, b, where: str) -> None:
+    flat_a, _ = jax.tree_util.tree_flatten_with_path(a)
+    flat_b, _ = jax.tree_util.tree_flatten_with_path(b)
+    for i, ((path, x), (_, y)) in enumerate(zip(flat_a, flat_b)):
+        name = jax.tree_util.keystr(path)
+        if any(dead in name for dead in _DEAD_LOOKAHEAD):
+            continue
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y), err_msg=f"{where} leaf {i} {name}")
+
+
+def test_narrow_lookahead_end_to_end_matches_full_table():
+    """Drive real games through kan/rinshan and compare against a full-table env.
+
+    The only difference between the two traced step functions is whether
+    ``_yaku_lookahead`` is narrowed. Any code that read a column the narrow path
+    leaves zero (for example the rinshan promotion reading the wrong seat) would
+    change a behavior-relevant state leaf.
+    """
+    original = logic._yaku_lookahead
+
+    def full_lookahead(state, tile, next_tile, *args, **kwargs):
+        kwargs.pop("tsumo_player", None)
+        kwargs.pop("ron_exclude", None)
+        return original(state, tile, next_tile, *args, **kwargs)
+
+    env_opt = mahjax.make("red_4p", round_mode="east", round_end="auto")
+    step_opt = jax.jit(lambda s, a, k: env_opt.step(s, a, k))
+    # Trace the optimized step before the patch goes in.
+    probe_root = jax.random.PRNGKey(99)
+    probe = env_opt.init(jax.random.fold_in(probe_root, 0))
+    jax.block_until_ready(step_opt(probe, jnp.int32(0), jax.random.fold_in(probe_root, 1)))
+
+    try:
+        logic._yaku_lookahead = full_lookahead
+        env_ref = mahjax.make("red_4p", round_mode="east", round_end="auto")
+        step_ref = jax.jit(lambda s, a, k: env_ref.step(s, a, k))
+        probe = env_ref.init(jax.random.fold_in(probe_root, 0))
+        jax.block_until_ready(step_ref(probe, jnp.int32(0), jax.random.fold_in(probe_root, 1)))
+    finally:
+        logic._yaku_lookahead = original
+
+    rule = jax.jit(mahjax.rule_based_player)
+
+    def pick(state, key):
+        mask = state.legal_action_mask
+        self_kan = mask[37:71]
+        if bool(self_kan.any()):
+            return (jnp.int32(37) + jnp.argmax(self_kan.astype(jnp.int32))).astype(jnp.int32)
+        if bool(mask[Action.OPEN_KAN]):
+            return jnp.int32(Action.OPEN_KAN)
+        return rule(state, key)
+
+    n_kan = 0
+    for seed in (0, 1):
+        root = jax.random.PRNGKey(seed)
+        s_opt = env_opt.init(jax.random.fold_in(root, 0))
+        s_ref = env_ref.init(jax.random.fold_in(root, 0))
+        act_key = jax.random.PRNGKey(seed + 1000)
+        for i in range(240):
+            if bool(s_opt.terminated) or bool(s_opt.truncated):
+                break
+            act_key, k = jax.random.split(act_key)
+            action = pick(s_opt, k)
+            n_kan += int(37 <= int(action) < 71 or int(action) == int(Action.OPEN_KAN))
+            step_key = jax.random.fold_in(root, i + 1)
+            s_opt = step_opt(s_opt, action, step_key)
+            s_ref = step_ref(s_ref, action, step_key)
+            _assert_same_except_dead_lookahead(s_opt, s_ref, f"seed {seed} step {i}")
+    assert n_kan > 0, "the games declared no kan; _kan's narrowed lanes were not exercised"

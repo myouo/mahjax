@@ -40,6 +40,10 @@ class PlayerStateArrays:
     hand_ids: jnp.ndarray = jnp.full((NUM_PLAYERS, MAX_HAND_TILES), SENTINEL_TILE_ID, dtype=jnp.int16)
     legal_action_mask: jnp.ndarray = jnp.zeros((NUM_PLAYERS, LEGAL_ACTION_SIZE), dtype=jnp.bool_)
     can_win: jnp.ndarray = jnp.zeros((NUM_PLAYERS, NUM_TILE_TYPES), dtype=jnp.bool_)
+    # Step-local look-ahead cache, shape (player, RON/TSUMO column). Only the
+    # entries the next decision reads are computed (see ``_yaku_lookahead``);
+    # other entries are zero or stale, not a full judge. Use ``Yaku.judge`` for
+    # a full per-player table.
     has_yaku: jnp.ndarray = jnp.zeros((NUM_PLAYERS, 2), dtype=jnp.bool_)
     fan: jnp.ndarray = jnp.zeros((NUM_PLAYERS, 2), dtype=jnp.int32)
     fu: jnp.ndarray = jnp.zeros((NUM_PLAYERS, 2), dtype=jnp.int32)

@@ -1,4 +1,19 @@
 from mahjax._src.types import Array, PRNGKey
+from mahjax.arena import (
+    DEFAULT_MAX_STEPS,
+    Actor,
+    Arena,
+    BatchResult,
+    JointActor,
+    MatchResult,
+    batched_kyoku_aligned_step_key,
+    kyoku_aligned_step_key,
+    make_seat_actor,
+    ranks_from_scores,
+    rotate_actors,
+    round_is_over,
+    seat_rotations,
+)
 from mahjax.common.action import Action
 from mahjax.common.config import GameConfig
 from mahjax.common.hand import Hand
@@ -32,6 +47,20 @@ __all__ = [
     "EnvId",
     "make",
     "available_envs",
+    # arena / match runner
+    "Actor",
+    "Arena",
+    "BatchResult",
+    "DEFAULT_MAX_STEPS",
+    "JointActor",
+    "MatchResult",
+    "batched_kyoku_aligned_step_key",
+    "kyoku_aligned_step_key",
+    "make_seat_actor",
+    "ranks_from_scores",
+    "rotate_actors",
+    "round_is_over",
+    "seat_rotations",
     # main mahjong api
     "Tile",
     "River",

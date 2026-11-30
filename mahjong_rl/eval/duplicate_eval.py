@@ -102,8 +102,10 @@ def _play_duplicate_chunk_core(
         done = states.terminated | states.truncated
         step_keys = jax.vmap(lambda k: jax.random.split(k, 3))(rngs)  # (L, 3, 2)
         rngs, k1, k2 = step_keys[:, 0], step_keys[:, 1], step_keys[:, 2]
-        # Deterministic kyoku-aligned wall key so all 4 duplicate rotations see identical
-        # deals on identical kyokus regardless of turn-count drift!
+        # Kyoku-aligned env key: lanes at the same (round, honba) step with the same
+        # key, so turn-count drift cannot change a deal. The deck a lane already holds
+        # was dealt from the previous kyoku's key, so rotations whose honba histories
+        # diverged can be at the same kyoku with different decks.
         kyoku_id = states.round_state.round.astype(jnp.int32) * 64 + jnp.minimum(
             states.round_state.honba.astype(jnp.int32), 63
         )

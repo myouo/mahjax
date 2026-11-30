@@ -63,7 +63,7 @@ while not state.terminated.all():
 | `rewards` | `(4,)` | `float32` | 4-player reward vector for the **step that just ran**. Mahjong rewards are score deltas in hundreds of points (e.g. ron payments, tsumo payments, tenpai/noten settlement, illegal-action penalty). Zero in steps that produced no scoring event. |
 | `terminated` | `()` | `bool` | Game terminal. `True` once for the step that ends the game; remains `True` afterwards. After it goes `True`, subsequent `env.step` calls return the state unchanged with zero rewards. |
 | `truncated` | `()` | `bool` | Reserved for external truncation wrappers (e.g. `TimeLimit`). MahJax does not itself produce truncated episodes. |
-| `step_count` | `()` | `int32` | Total `env.step` calls applied so far. |
+| `step_count` | `()` | `int32` | Total engine actions applied so far. With `auto_skip_forced=True` this also counts the forced actions the env plays internally, so it can exceed the number of external `env.step` calls. |
 | `players` | nested | `PlayerStateArrays` | Per-player arrays — see below. |
 | `round_state` | nested | `RoundState` | Round-level arrays — see below. |
 
@@ -74,11 +74,11 @@ All entries are leading-axis-`4` arrays indexed by absolute player id (seat 0..3
 | Field | Shape | Type | Meaning |
 | :--- | :---: | :--- | :--- |
 | `hand` | `(4, 34)` | `int8` | Tile-type histogram of each player's concealed hand. |
-| `legal_action_mask` | `(4, num_actions)` | `bool` | Per-player legal action mask. The 1-D `state.legal_action_mask` is `players.legal_action_mask[current_player]`. |
+| `legal_action_mask` | `(4, num_actions)` | `bool` | Per-player legal action mask. The 1-D `state.legal_action_mask` is the subset open to `current_player` right now: if they can RON the pending tile, only RON and PASS are offered first, while a waiting PON/CHI/KAN stays in their row until they pass. Outside those call windows it equals `players.legal_action_mask[current_player]`. |
 | `can_win` | `(4, 34)` | `bool` | For each player and tile type, whether the player can win on that tile. |
-| `has_yaku` | `(4, 2)` | `bool` | Whether each player has a valid yaku, for RON / TSUMO respectively. |
-| `fan` | `(4, 2)` | `int32` | Fan count, for RON / TSUMO respectively. |
-| `fu` | `(4, 2)` | `int32` | Fu count, for RON / TSUMO respectively. |
+| `has_yaku` | `(4, 2)` | `bool` | Step-local yaku look-ahead cache, column 0 = RON and column 1 = TSUMO. Only the entries the engine reads for the current decision are filled (see the note below the table). |
+| `fan` | `(4, 2)` | `int32` | Fan count in the same look-ahead cache. |
+| `fu` | `(4, 2)` | `int32` | Fu count in the same look-ahead cache. |
 | `melds` | `(4, 4)` | `uint16` | Packed meld records (action / target / src); decode them with `Meld.action`, `Meld.target_tile` and `Meld.src` from `mahjax.common.meld`. |
 | `meld_counts` | `(4,)` | `int8` | Number of melds claimed by each player. |
 | `river` | `(4, 24)` | `uint16` | Discard rivers; packed tile + tsumogiri flag. |
@@ -93,6 +93,19 @@ All entries are leading-axis-`4` arrays indexed by absolute player id (seat 0..3
 | `pon` | `(4, 34)` | `int32` | Bookkeeping for pon-related calls per tile type. |
 | `has_won` | `(4,)` | `bool` | Whether each player won this round (set on RON / TSUMO). |
 | `n_kan` | `(4,)` | `int8` | Number of kan declared by each player this round. |
+
+!!! note "`has_yaku` / `fan` / `fu` are a step-local cache, not a full judge"
+    The engine only computes the columns its next decision can consume:
+
+    - after a discard: column 0 (RON) for every seat except the discarder, and
+      column 1 (TSUMO on the next draw) for the next seat;
+    - after a kan: column 0 for every seat except the kanner, and column 1 for
+      the kanner (the rinshan draw);
+    - on the dealer's first draw of a round: column 0 for the dealer.
+
+    Every other entry is zero or left over from an earlier step. Use
+    `Yaku.judge(hand, is_ron, player, state, ...)` when you need a full
+    per-player judge; do not read these arrays as one.
 
 ### `state.round_state` — round-level state
 

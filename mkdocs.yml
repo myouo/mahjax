@@ -2,8 +2,8 @@ site_name: MahJax Documentation
 site_description: GPU-accelerated Riichi Mahjong simulators for reinforcement learning
 site_author: Soichiro Nishimori
 site_url: https://nissymori.github.io/mahjax/
-repo_name: nissymori/mahjax
-repo_url: https://github.com/nissymori/mahjax
+repo_name: myouo/mahjax
+repo_url: https://github.com/myouo/mahjax
 copyright: Copyright © MahJax Authors
 
 nav:
@@ -21,7 +21,7 @@ nav:
   - API:
       - Reference: api.md
       - Arena: arena.md
-  - GitHub: https://github.com/nissymori/mahjax
+  - GitHub: https://github.com/myouo/mahjax
 
 theme:
   name: material

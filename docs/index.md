@@ -19,7 +19,7 @@
 - 🚀 **Vectorized Environment:** Extremely fast (approx. **2M steps/sec** on 8x A100 GPUs).
 - 🎨 **Rich Visualization:** a browser UI that also plays states back in notebooks, with bilingual tiles **for those unfamiliar with Kanji**.
 - 🎮 **Playable Interface:** A web-based UI allows you to play directly against the agents you train.
-- 📚 **RL Examples:** Simple examples for Behavior Cloning + PPO in the [`examples/`](https://github.com/nissymori/mahjax/tree/main/examples).
+- 📚 **RL Examples:** Simple examples for Behavior Cloning + PPO in the [`examples/`](https://github.com/myouo/mahjax/tree/main/examples).
 
 For more details, please refer to the [Documentation](https://nissymori.github.io/mahjax/).
 
@@ -33,7 +33,7 @@ pip install mahjax
 📣 MahJax is currently under active development. If you prefer to use the latest codebase with the newest features, please clone the repository and install it in editable mode:
 
 ```bash
-git clone https://github.com/nissymori/mahjax.git
+git clone https://github.com/myouo/mahjax.git
 cd mahjax
 pip install -e .
 ```
@@ -116,10 +116,10 @@ Currently, MahJax supports the following rules:
 
 | Rule | id | Status | Code | Speed (steps/sec) |
 |------|------|--------|------|--------|
-| No-Red Mahjong | `no_red_4p` | ✅ | [mahjong_4p](https://github.com/nissymori/mahjax/tree/main/mahjax/mahjong_4p) with `NO_RED` | ≈ `red_4p` |
-| Red Mahjong | `red_4p` | ✅ | [mahjong_4p](https://github.com/nissymori/mahjax/tree/main/mahjax/mahjong_4p) | ~1M |
-| No-Red Mahjong (3-player) | `no_red_3p` | ✅ | [mahjong_3p](https://github.com/nissymori/mahjax/tree/main/mahjax/mahjong_3p) with `NO_RED` | - |
-| Red Mahjong (3-player) | `red_3p` | ✅ | [mahjong_3p](https://github.com/nissymori/mahjax/tree/main/mahjax/mahjong_3p) | - |
+| No-Red Mahjong | `no_red_4p` | ✅ | [mahjong_4p](https://github.com/myouo/mahjax/tree/main/mahjax/mahjong_4p) with `NO_RED` | ≈ `red_4p` |
+| Red Mahjong | `red_4p` | ✅ | [mahjong_4p](https://github.com/myouo/mahjax/tree/main/mahjax/mahjong_4p) | ~1M |
+| No-Red Mahjong (3-player) | `no_red_3p` | ✅ | [mahjong_3p](https://github.com/myouo/mahjax/tree/main/mahjax/mahjong_3p) with `NO_RED` | - |
+| Red Mahjong (3-player) | `red_3p` | ✅ | [mahjong_3p](https://github.com/myouo/mahjax/tree/main/mahjax/mahjong_3p) | - |
 | Selective Rules | - | 🚧 | - | - |
 
 `red_4p` implements standard 4-player riichi mahjong with red fives.
@@ -149,7 +149,7 @@ env = mahjax.make(
 ```
 
 > [!NOTE]
-> The observation features are not yet finalized (though the current version suffices for RL with BC; see [examples/](https://github.com/nissymori/mahjax/tree/main/examples)).
+> The observation features are not yet finalized (though the current version suffices for RL with BC; see [examples/](https://github.com/myouo/mahjax/tree/main/examples)).
 
 
 ## See also

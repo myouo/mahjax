@@ -45,7 +45,7 @@ hf = [
 
 [project.urls]
 "Documentation" = "https://nissymori.github.io/mahjax/"
-"Source" = "https://github.com/nissymori/mahjax"
+"Source" = "https://github.com/myouo/mahjax"
 
 [tool.setuptools.dynamic]
 version = { attr = "mahjax.__version__" }

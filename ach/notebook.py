@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ach.hf_sync import local_shards_complete, split_is_complete
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CONTENT_ROOT = Path("/content")
 
@@ -121,6 +123,8 @@ class Phase0RunConfig:
             raise ValueError("skip_selfplay_gate and fail_on_gate are mutually exclusive")
         if self.hf_restore_only and not self.hf_shard_repo:
             raise ValueError("hf_restore_only=True requires hf_shard_repo")
+        if self.hf_restore_only and self.force_rebuild:
+            raise ValueError("force_rebuild and hf_restore_only are mutually exclusive")
         if int(self.hf_sync_interval_sec) < 10:
             raise ValueError("hf_sync_interval_sec must be >= 10")
 
@@ -287,22 +291,12 @@ def _print_shard_summary(manifest: Dict[str, Any]) -> None:
 
 def _split_complete(split_dir: Path) -> bool:
     """True when a completed split manifest lists exactly the shards on disk."""
-    manifest = _load_json(split_dir / "manifest.json")
-    if not isinstance(manifest, dict) or not manifest.get("completed"):
-        return False
-    summary = manifest.get("summary")
-    if not isinstance(summary, dict):
-        return False
-    expected = int(summary.get("num_shards", -1))
-    if expected <= 0:
-        return False
-    actual = sum(1 for _ in split_dir.glob("phase0_shard_*.npz"))
-    return actual == expected
+    return split_is_complete(split_dir)
 
 
 def shards_complete(cfg: Phase0RunConfig) -> bool:
-    """True when train/ and val/ both have a complete, count-consistent manifest."""
-    return _split_complete(cfg.shard_dir / "train") and _split_complete(cfg.shard_dir / "val")
+    """True when train/ and val/ both have a complete, manifest-consistent shard set."""
+    return local_shards_complete(cfg.shard_dir)
 
 
 def shard_summary(cfg: Phase0RunConfig) -> Dict[str, Any]:
@@ -315,6 +309,32 @@ def shard_summary(cfg: Phase0RunConfig) -> Dict[str, Any]:
         split_manifest = _load_json(cfg.shard_dir / split / "manifest.json") or {}
         manifest[split] = split_manifest.get("summary", {})
     return manifest
+
+
+def _selection_mismatch(cfg: Phase0RunConfig, root_manifest: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Describe why an existing complete shard set was built for another config."""
+    if not isinstance(root_manifest, dict):
+        return None
+    selection = root_manifest.get("selection")
+    if not isinstance(selection, dict):
+        return None
+    policy = selection.get("policy")
+    if policy not in (None, "restored", cfg.selection):
+        return f"selection policy {policy!r} != {cfg.selection!r}"
+    if "max_games" in selection and int(selection["max_games"]) != int(cfg.max_games):
+        return f"max_games {selection['max_games']} != {cfg.max_games}"
+    if "selected_refs" in selection and "train_refs" in selection:
+        selected = int(selection["selected_refs"])
+        expected_train = max(1, min(selected - 1, int(round(selected * float(cfg.train_ratio)))))
+        if int(selection["train_refs"]) != expected_train:
+            return (
+                f"train_refs {selection['train_refs']} != {expected_train} for "
+                f"selected_refs={selected}, train_ratio={cfg.train_ratio}"
+            )
+    years = root_manifest.get("years")
+    if isinstance(years, list) and tuple(int(y) for y in years) != cfg.years:
+        return f"years {tuple(years)} != {cfg.years}"
+    return None
 
 
 def restore_phase0_shards(
@@ -335,12 +355,24 @@ def restore_phase0_shards(
     else:
         from ach.hf_sync import restore_phase0_shards_from_hf
 
-        restore_phase0_shards_from_hf(cfg, force=force)
+        restore_phase0_shards_from_hf(
+            cfg,
+            force=force,
+            allow_missing_repo=False,
+            raise_on_error=True,
+        )
     if not shards_complete(cfg):
         raise RuntimeError(
             f"train/val shards under {cfg.shard_dir} are incomplete after restoring "
-            f"{cfg.hf_shard_repo}; check that the dataset repo has train/ val/ manifests "
-            "and every phase0_shard_*.npz listed by them."
+            f"{cfg.hf_shard_repo}; every phase0_shard_*.npz declared by the split "
+            "manifests must be present."
+        )
+    mismatch = _selection_mismatch(cfg, _load_json(cfg.shard_dir / "manifest.json"))
+    if mismatch:
+        raise RuntimeError(
+            f"restored shards under {cfg.shard_dir} were built for a different "
+            f"selection ({mismatch}); point hf_shard_repo at the matching dataset "
+            "or set force_rebuild=True and convert locally."
         )
     manifest = shard_summary(cfg)
     _print_shard_summary(manifest)
@@ -361,23 +393,41 @@ def prepare_phase0_data(
     """
     print(f"[prepare] data_dir={cfg.data_dir}")
     print(f"[prepare] shard_dir={cfg.shard_dir}")
-    if not dry_run and cfg.hf_shard_repo:
-        from ach.hf_sync import restore_phase0_shards_from_hf
+    if dry_run:
+        if cfg.hf_shard_repo:
+            print(f"[prepare] dry_run: would restore {cfg.hf_shard_repo} into {cfg.shard_dir}")
+        if not cfg.hf_restore_only:
+            _run_module("ach.prepare_tenhou", _module_args(cfg.prepare_argv()), dry_run=True)
+        return {}
+    if cfg.hf_shard_repo:
+        from ach.hf_sync import download_phase0_shards, restore_phase0_shards_from_hf
 
-        restore_phase0_shards_from_hf(cfg)
-    if not dry_run and shards_complete(cfg):
-        print("[prepare] train/val shards are complete; skipping Tenhou conversion")
-        manifest = shard_summary(cfg)
-        _print_shard_summary(manifest)
-        return manifest
+        if cfg.hf_restore_only:
+            # Restore-only must surface missing manifests/permissions instead of
+            # falling back to an ~8 GB tar download and ~19 GB reconversion.
+            download_phase0_shards(cfg, allow_missing_repo=False)
+        else:
+            restore_phase0_shards_from_hf(cfg)
+    if shards_complete(cfg):
+        if cfg.force_rebuild:
+            print("[prepare] force_rebuild=True; ignoring existing complete shards")
+        else:
+            mismatch = _selection_mismatch(cfg, _load_json(cfg.shard_dir / "manifest.json"))
+            if mismatch:
+                raise RuntimeError(
+                    f"existing shards under {cfg.shard_dir} were built for a different "
+                    f"selection ({mismatch}); rerun with force_rebuild=True to reconvert."
+                )
+            print("[prepare] train/val shards are complete; skipping Tenhou conversion")
+            manifest = shard_summary(cfg)
+            _print_shard_summary(manifest)
+            return manifest
     if cfg.hf_restore_only:
         raise RuntimeError(
             f"hf_restore_only=True but train/val shards are incomplete under {cfg.shard_dir}; "
             f"restore from {cfg.hf_shard_repo} failed or the repo layout is wrong."
         )
-    _run_module("ach.prepare_tenhou", _module_args(cfg.prepare_argv()), dry_run=dry_run)
-    if dry_run:
-        return {}
+    _run_module("ach.prepare_tenhou", _module_args(cfg.prepare_argv()), dry_run=False)
     manifest = _load_json(cfg.shard_dir / "manifest.json")
     if manifest is None:
         raise FileNotFoundError(f"missing shard manifest: {cfg.shard_dir / 'manifest.json'}")
@@ -460,9 +510,7 @@ def show_phase0_report(cfg: Phase0RunConfig) -> Dict[str, Any]:
     _print_metric("call_f1", metrics.get("val_call_f1"), ">=", gate.get("min_call_f1"))
     _print_metric("riichi_acc", metrics.get("val_riichi_acc"), ">=", gate.get("min_riichi_acc"))
     _print_metric("call_rate_bias", metrics.get("val_call_rate_bias"), "<=", gate.get("max_call_rate_bias"))
-    _print_metric(
-        "riichi_rate_bias", metrics.get("val_riichi_rate_bias"), "<=", gate.get("max_riichi_rate_bias")
-    )
+    _print_metric("riichi_rate_bias", metrics.get("val_riichi_rate_bias"), "<=", gate.get("max_riichi_rate_bias"))
     _print_range(
         "optimal_temp",
         metrics.get("val_optimal_temp"),
@@ -476,12 +524,8 @@ def show_phase0_report(cfg: Phase0RunConfig) -> Dict[str, Any]:
         ">=",
         gate.get("min_belief_ce_reduction"),
     )
-    _print_metric(
-        "tenpai_auc_all", metrics.get("val_tenpai_auc_all"), ">=", gate.get("min_tenpai_auc_all")
-    )
-    _print_metric(
-        "tenpai_auc_high", metrics.get("val_tenpai_auc_high"), ">=", gate.get("min_tenpai_auc_high")
-    )
+    _print_metric("tenpai_auc_all", metrics.get("val_tenpai_auc_all"), ">=", gate.get("min_tenpai_auc_all"))
+    _print_metric("tenpai_auc_high", metrics.get("val_tenpai_auc_high"), ">=", gate.get("min_tenpai_auc_high"))
 
     print("[D3] Dual-critic rank valuation")
     _print_metric("student_rank_ce", metrics.get("val_student_rank_ce"), "<=", gate.get("max_student_rank_ce"))
@@ -549,10 +593,7 @@ def train_phase0_pipeline(
             restore_phase0_from_hf(cfg)
         uploader = Phase0HFUploader(cfg)
         if uploader.start():
-            print(
-                f"[hf] checkpoint sync every {cfg.hf_sync_interval_sec}s -> "
-                f"https://huggingface.co/{cfg.hf_repo}"
-            )
+            print(f"[hf] checkpoint sync every {cfg.hf_sync_interval_sec}s -> " f"https://huggingface.co/{cfg.hf_repo}")
         else:
             uploader = None
 
@@ -574,9 +615,7 @@ def train_phase0_pipeline(
         if stopped:
             try:
                 uploader.sync_now(
-                    commit_message="Final ACH Phase 0 sync"
-                    if failed is None
-                    else "ACH Phase 0 interrupted sync"
+                    commit_message="Final ACH Phase 0 sync" if failed is None else "ACH Phase 0 interrupted sync"
                 )
             except Exception as exc:  # local artifacts remain the source of truth
                 print(f"[hf] final upload skipped/failed ({type(exc).__name__}: {exc})")
@@ -676,10 +715,7 @@ def checkpoint_status(cfg: Phase0RunConfig) -> Dict[str, Any]:
         from ach.hf_sync import has_hf_token
 
         status["hf_token_available"] = has_hf_token(secret_name=cfg.hf_token_secret)
-        print(
-            f"[hf] model_repo={cfg.hf_repo} "
-            f"token={'found' if status['hf_token_available'] else 'missing'}"
-        )
+        print(f"[hf] model_repo={cfg.hf_repo} " f"token={'found' if status['hf_token_available'] else 'missing'}")
     if cfg.hf_shard_repo:
         print(f"[hf] shard_repo={cfg.hf_shard_repo} (opt-in backup)")
     return status

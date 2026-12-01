@@ -9,8 +9,10 @@ import pytest
 
 from ach.hf_sync import (
     Phase0HFUploader,
+    ShardRepoError,
     download_phase0_bundle,
     download_phase0_shards,
+    split_is_complete,
     upload_phase0_bundle,
     upload_phase0_shards,
 )
@@ -30,7 +32,13 @@ def _cfg(tmp_path: Path, **overrides) -> Phase0RunConfig:
     return Phase0RunConfig(**base)
 
 
-def _fake_hf_api(monkeypatch, *, repo_info_error: Exception | None = None) -> list:
+def _fake_hf_api(
+    monkeypatch,
+    *,
+    repo_info_error: Exception | None = None,
+    files: list[str] | None = None,
+    manifest_root: Path | None = None,
+) -> list:
     import huggingface_hub
 
     calls: list = []
@@ -55,6 +63,18 @@ def _fake_hf_api(monkeypatch, *, repo_info_error: Exception | None = None) -> li
                 raise repo_info_error
             return {}
 
+        def list_repo_files(self, **kwargs):
+            calls.append(("list_repo_files", kwargs))
+            return list(files or [])
+
+        def hf_hub_download(self, *, filename, **kwargs):
+            from huggingface_hub.utils import EntryNotFoundError
+
+            calls.append(("hf_hub_download", {"filename": filename, **kwargs}))
+            if manifest_root is None or not (manifest_root / filename).is_file():
+                raise EntryNotFoundError(f"missing {filename}")
+            return str(manifest_root / filename)
+
     monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
     return calls
 
@@ -75,10 +95,16 @@ def _write_local_shards(root: Path, *, train: int = 2, val: int = 1) -> None:
     for split, count in (("train", train), ("val", val)):
         split_dir = root / split
         split_dir.mkdir(parents=True, exist_ok=True)
-        for idx in range(count):
-            (split_dir / f"phase0_shard_{idx:05d}.npz").write_bytes(b"x")
+        names = [f"phase0_shard_{idx:05d}.npz" for idx in range(count)]
+        for name in names:
+            (split_dir / name).write_bytes(b"x")
         (split_dir / "manifest.json").write_text(
-            json.dumps({"completed": True, "summary": {"num_shards": count}}),
+            json.dumps(
+                {
+                    "completed": True,
+                    "summary": {"num_shards": count, "shards_written": names},
+                }
+            ),
             encoding="utf-8",
         )
 
@@ -190,13 +216,34 @@ def test_hf_repo_blank_disables_sync_and_interval_is_validated(tmp_path):
         _cfg(tmp_path, hf_sync_interval_sec=5)
 
 
-def test_download_shards_resumes_when_root_manifest_exists_but_splits_do_not(
-    tmp_path, monkeypatch
-):
+def test_download_shards_resumes_when_root_manifest_exists_but_splits_do_not(tmp_path, monkeypatch):
     """A root manifest alone is not a completed download (HF may fetch it first)."""
     import huggingface_hub
 
-    _fake_hf_api(monkeypatch)
+    remote = tmp_path / "remote"
+    for split, count in (("train", 2), ("val", 1)):
+        (remote / split).mkdir(parents=True, exist_ok=True)
+        names = [f"phase0_shard_{idx:05d}.npz" for idx in range(count)]
+        (remote / split / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "completed": True,
+                    "summary": {"num_shards": count, "shards_written": names},
+                }
+            ),
+            encoding="utf-8",
+        )
+    _fake_hf_api(
+        monkeypatch,
+        files=[
+            "train/manifest.json",
+            "val/manifest.json",
+            "train/phase0_shard_00000.npz",
+            "train/phase0_shard_00001.npz",
+            "val/phase0_shard_00000.npz",
+        ],
+        manifest_root=remote,
+    )
     snapshot_calls: list = []
 
     def fake_snapshot_download(**kwargs):
@@ -208,11 +255,15 @@ def test_download_shards_resumes_when_root_manifest_exists_but_splits_do_not(
     cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-data")
     cfg.shard_dir.mkdir(parents=True)
     (cfg.shard_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    stale = cfg.shard_dir / "train" / "phase0_shard_00099.npz"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_bytes(b"stale")
 
     files = download_phase0_shards(cfg, token="hf_test")
 
     assert snapshot_calls
     assert any(path.name == "phase0_shard_00000.npz" for path in files)
+    assert not stale.exists()
 
 
 def test_download_shards_skips_only_when_both_splits_are_complete(tmp_path, monkeypatch):
@@ -227,3 +278,64 @@ def test_download_shards_skips_only_when_both_splits_are_complete(tmp_path, monk
     )
 
     assert download_phase0_shards(cfg, token="hf_test") == []
+
+
+def test_download_shards_fails_fast_when_split_manifest_is_missing(tmp_path, monkeypatch):
+    """Do not download ~18 GB before discovering the Kaggle final sync never ran."""
+    import huggingface_hub
+
+    remote = tmp_path / "remote"
+    (remote / "val").mkdir(parents=True)
+    (remote / "val" / "manifest.json").write_text(
+        json.dumps({"completed": True, "summary": {"num_shards": 1}}), encoding="utf-8"
+    )
+    _fake_hf_api(
+        monkeypatch,
+        files=[
+            "train/phase0_shard_00000.npz",
+            "val/manifest.json",
+            "val/phase0_shard_00000.npz",
+        ],
+        manifest_root=remote,
+    )
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda **kwargs: pytest.fail("must not download without a completed train manifest"),
+    )
+    cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-data")
+
+    with pytest.raises(ShardRepoError, match="train/manifest.json"):
+        download_phase0_shards(cfg, token="hf_test")
+
+
+def test_download_shards_rejects_inaccessible_repo_in_restore_only_mode(tmp_path, monkeypatch):
+    class RepositoryNotFoundError(Exception):
+        pass
+
+    _fake_hf_api(monkeypatch, repo_info_error=RepositoryNotFoundError("missing"))
+    cfg = _cfg(tmp_path, hf_shard_repo="owner/private-ach-data")
+
+    with pytest.raises(ShardRepoError, match="not accessible"):
+        download_phase0_shards(cfg, token="hf_test", allow_missing_repo=False)
+
+
+def test_split_is_complete_checks_declared_shard_names(tmp_path):
+    split = tmp_path / "val"
+    split.mkdir()
+    for name in ("phase0_shard_00000.npz", "phase0_shard_00001.npz", "phase0_shard_00002.npz"):
+        (split / name).write_bytes(b"x")
+    manifest = {
+        "completed": True,
+        "summary": {
+            "num_shards": 2,
+            "shards_written": ["phase0_shard_00000.npz", "phase0_shard_00002.npz"],
+        },
+    }
+    (split / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Equal counts are not enough: a stale extra shard hides a missing declared shard.
+    assert not split_is_complete(split)
+
+    (split / "phase0_shard_00001.npz").unlink()
+    assert split_is_complete(split)

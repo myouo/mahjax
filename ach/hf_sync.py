@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 if TYPE_CHECKING:
     from ach.notebook import Phase0RunConfig
@@ -22,6 +22,10 @@ if TYPE_CHECKING:
 BUNDLE_PATTERNS: tuple[str, ...] = ("*.pkl", "*.json", "*.png", "*.md", "*.msgpack")
 SHARD_PATTERNS: tuple[str, ...] = ("phase0_shard_*.npz", "manifest.json", "progress.json")
 _TRAIN_FILES = ("train_checkpoint.pkl", "train_history.json", "manifest.json", "ema_params.msgpack")
+
+
+class ShardRepoError(RuntimeError):
+    """The HF shard repo cannot be restored safely (missing manifests/access)."""
 
 
 def resolve_hf_token(token: Optional[str] = None, secret_name: str = "HF_TOKEN") -> Optional[str]:
@@ -210,8 +214,7 @@ def upload_phase0_shards(
                 repo_type="dataset",
                 path_in_repo=split,
                 allow_patterns=patterns,
-                commit_message=commit_message
-                or f"Sync ACH Phase 0 {split} shards {start}..{start + len(chunk) - 1}",
+                commit_message=commit_message or f"Sync ACH Phase 0 {split} shards {start}..{start + len(chunk) - 1}",
             )
             total += len(chunk)
             total_mb += sum(p.stat().st_size for p in chunk) / (1024**2)
@@ -226,7 +229,14 @@ def upload_phase0_shards(
     }
 
 
-def _split_complete(split_dir: Path) -> bool:
+def split_is_complete(split_dir: Path) -> bool:
+    """True when a completed split manifest lists exactly the shards on disk.
+
+    The manifest's ``shards_written`` entries are authoritative when present:
+    HF uploads never delete old files, so a stale extra ``.npz`` from an older
+    conversion must not make a valid restore look incomplete (or a missing
+    declared shard hide behind a count-only check).
+    """
     manifest = _load_json_file(split_dir / "manifest.json")
     if not isinstance(manifest, dict) or not manifest.get("completed"):
         return False
@@ -236,11 +246,23 @@ def _split_complete(split_dir: Path) -> bool:
     expected = int(summary.get("num_shards", -1))
     if expected <= 0:
         return False
-    return sum(1 for _ in split_dir.glob("phase0_shard_*.npz")) == expected
+    actual = {p.name for p in split_dir.glob("phase0_shard_*.npz")}
+    declared = summary.get("shards_written")
+    if isinstance(declared, list) and declared:
+        expected_names = {Path(str(p)).name for p in declared}
+        if len(expected_names) != expected:
+            return False
+        return actual == expected_names
+    return len(actual) == expected
 
 
-def _local_shards_complete(root: Path) -> bool:
-    return _split_complete(root / "train") and _split_complete(root / "val")
+def local_shards_complete(root: Path) -> bool:
+    return split_is_complete(root / "train") and split_is_complete(root / "val")
+
+
+# Backwards-compatible private alias used by older tests/callers.
+_split_complete = split_is_complete
+_local_shards_complete = local_shards_complete
 
 
 def _load_json_file(path: Path) -> Any:
@@ -252,21 +274,118 @@ def _load_json_file(path: Path) -> Any:
         return None
 
 
+def _remote_manifest(api: Any, repo: str, split: str, token: str) -> Dict[str, Any]:
+    """Fetch a split manifest before touching the (large) shard payloads."""
+    from huggingface_hub.utils import EntryNotFoundError
+
+    path = f"{split}/manifest.json"
+    try:
+        local = api.hf_hub_download(
+            repo_id=repo,
+            filename=path,
+            repo_type="dataset",
+            token=token,
+        )
+    except EntryNotFoundError as exc:
+        raise ShardRepoError(
+            f"HF dataset repo {repo} has no {path}. The conversion session uploaded "
+            f"{split} shards but never uploaded the completed split manifest."
+        ) from exc
+    try:
+        manifest = json.loads(Path(local).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ShardRepoError(f"HF dataset repo {repo}: {path} is not valid JSON") from exc
+    if not isinstance(manifest, dict) or not manifest.get("completed"):
+        raise ShardRepoError(
+            f"HF dataset repo {repo}: {path} is not marked completed; the {split} " "conversion did not finish."
+        )
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict) or int(summary.get("num_shards", 0)) <= 0:
+        raise ShardRepoError(f"HF dataset repo {repo}: {path} has no usable shard summary")
+    return manifest
+
+
+def _remote_shard_patterns(api: Any, repo: str, token: str) -> List[str]:
+    """Validate both split manifests remotely and return exact download patterns.
+
+    This runs before ``snapshot_download`` so a repo missing its final manifests
+    fails immediately instead of downloading ~18 GB first.  It also discovers
+    stale remote shards and excludes them from the download.
+    """
+    files = set(api.list_repo_files(repo_id=repo, repo_type="dataset"))
+    patterns: List[str] = []
+    for split in ("train", "val"):
+        manifest = _remote_manifest(api, repo, split, token)
+        summary = manifest["summary"]
+        expected_count = int(summary.get("num_shards", -1))
+        declared = summary.get("shards_written")
+        remote_split = {
+            name.split("/", 1)[1] for name in files if name.startswith(f"{split}/") and name.endswith(".npz")
+        }
+        if isinstance(declared, list) and declared:
+            expected = {Path(str(p)).name for p in declared}
+            if len(expected) != expected_count:
+                raise ShardRepoError(
+                    f"HF dataset repo {repo}: {split}/manifest.json declares "
+                    f"num_shards={expected_count} but lists {len(expected)} shard paths"
+                )
+            missing = sorted(expected - remote_split)
+            if missing:
+                raise ShardRepoError(
+                    f"HF dataset repo {repo}: {split}/manifest.json lists "
+                    f"{len(missing)} shard(s) that are not uploaded yet "
+                    f"(first: {missing[0]}); rerun the shard upload before restoring."
+                )
+            patterns.extend(f"{split}/{name}" for name in sorted(expected))
+        else:
+            if len(remote_split) < expected_count:
+                raise ShardRepoError(
+                    f"HF dataset repo {repo}: {split}/ has {len(remote_split)} shard(s), "
+                    f"but manifest declares {expected_count}; rerun the shard upload."
+                )
+            patterns.append(f"{split}/*")
+        patterns.append(f"{split}/manifest.json")
+    patterns.append("manifest.json")
+    return patterns
+
+
+def _prune_undeclared_shards(root: Path, patterns: Sequence[str]) -> None:
+    """Delete local shard files that the downloaded manifest does not declare."""
+    for split in ("train", "val"):
+        expected = {Path(p).name for p in patterns if p.startswith(f"{split}/") and p.endswith(".npz") and "*" not in p}
+        if not expected:
+            continue
+        split_dir = root / split
+        if not split_dir.is_dir():
+            continue
+        for path in sorted(split_dir.glob("phase0_shard_*.npz")):
+            if path.name not in expected:
+                path.unlink()
+                print(f"[hf] removed stale undeclared shard: {path}", flush=True)
+
+
 def download_phase0_shards(
     cfg: "Phase0RunConfig",
     *,
     token: Optional[str] = None,
     repo_id: Optional[str] = None,
     force: bool = False,
+    allow_missing_repo: bool = True,
 ) -> List[Path]:
-    """Restore train/val shards from a dataset repo, resuming partial downloads."""
+    """Restore train/val shards from a dataset repo, resuming partial downloads.
+
+    ``allow_missing_repo=False`` is the training/restore-only mode: an
+    inaccessible (404 can also mean "private and token lacks access") or
+    incomplete repo raises instead of silently triggering a full local
+    Tenhou download+conversion.
+    """
     from huggingface_hub import HfApi, snapshot_download
 
     repo = repo_id or cfg.hf_shard_repo
     if not repo:
         raise ValueError("hf_shard_repo is empty; set Phase0RunConfig.hf_shard_repo to a HF dataset repo id")
     root = Path(cfg.shard_dir)
-    if _local_shards_complete(root) and not force:
+    if local_shards_complete(root) and not force:
         print(f"[hf] local train/val shards are complete; keeping them: {root}")
         return []
 
@@ -276,19 +395,28 @@ def download_phase0_shards(
         api.repo_info(repo_id=repo, repo_type="dataset")
     except Exception as exc:
         if _is_missing_repo(exc):
-            print(f"[hf] dataset repo {repo} does not exist yet; building shards locally")
+            message = (
+                f"HF dataset repo {_repo_url(repo, 'dataset')} is not accessible: it does not "
+                "exist, or HF_TOKEN lacks read permission (HF returns 404 for private repos)."
+            )
+            if not allow_missing_repo:
+                raise ShardRepoError(message) from exc
+            print(f"[hf] WARNING: {message}")
+            print("[hf] allow_missing_repo=True: falling back to local Tenhou conversion")
             return []
         raise
 
+    patterns = _remote_shard_patterns(api, repo, tok)
     root.mkdir(parents=True, exist_ok=True)
     print(f"[hf] restoring shards {_repo_url(repo, 'dataset')} -> {root} ...", flush=True)
     snapshot_download(
         repo_id=repo,
         repo_type="dataset",
         local_dir=str(root),
-        allow_patterns=["train/*", "val/*", "manifest.json"],
+        allow_patterns=patterns,
         token=tok,
     )
+    _prune_undeclared_shards(root, patterns)
     files = sorted(p for p in root.rglob("*") if p.is_file())
     print(f"[hf] shard restore complete: {len(files)} files", flush=True)
     return files
@@ -427,12 +555,21 @@ def restore_phase0_shards_from_hf(
     *,
     token: Optional[str] = None,
     force: bool = False,
+    allow_missing_repo: bool = True,
+    raise_on_error: bool = False,
 ) -> List[Path]:
     if not cfg.hf_shard_repo:
         print("[hf] hf_shard_repo is empty; nothing to restore")
         return []
     try:
-        return download_phase0_shards(cfg, token=token, force=force)
+        return download_phase0_shards(
+            cfg,
+            token=token,
+            force=force,
+            allow_missing_repo=allow_missing_repo,
+        )
     except Exception as exc:
         print(f"[hf] shard restore skipped/failed ({type(exc).__name__}: {exc})")
+        if raise_on_error:
+            raise
         return []

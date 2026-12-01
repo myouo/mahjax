@@ -190,14 +190,30 @@ restore_phase0_shards(cfg)   # 校验 train/val manifest + shard 数，不下载
 train_phase0_pipeline(cfg)
 ```
 
-- `restore_phase0_shards` 只下载 `train/`、`val/` 和根 `manifest.json`，并逐个 split
-  检查 `manifest.summary.num_shards` 与磁盘上的 `phase0_shard_*.npz` 数量一致；
-  不完整会直接报错，不会 fallback 到重新转换。
+- `restore_phase0_shards` 在下载大文件**之前**先读取远端 `train/manifest.json` 与
+  `val/manifest.json`，要求两个 split 都 `completed=true`；然后只下载
+  `summary.shards_written` 列出的 shard。下载后逐个 split 检查磁盘文件名与
+  `shards_written` 完全一致（不是只比数量），不完整会直接报错，不会 fallback
+  到重新转换。旧版本上传留下的多余 shard 会被精确下载模式排除。
+- 如果 repo 缺少 split manifest（例如 Kaggle 最后一次 `sync_phase0_shards_to_hf`
+  没有跑完），恢复会在任何大文件下载前报错。回到仍保留 shard 的 Kaggle 会话补跑：
+  `from ach.hf_sync import sync_phase0_shards_to_hf; sync_phase0_shards_to_hf(CFG)`；
+  或者重新转换/修复后再上传。
 - 下载可续传：`download_phase0_shards` 只有在 train/val 两个 split 都完整时才跳过；
   中途断掉的下载会由 `snapshot_download` 继续补齐。
 - Colab 上需要 `HF_TOKEN` 对该私有 dataset repo 有读权限，磁盘预留 ≥25 GB。
-- `prepare_phase0_data` 在 shards 已完整时也会跳过转换；但训练端建议直接用
-  `restore_phase0_shards`，语义更明确。
+  同一个 token 还需要读 `myouo/sovereign-mahjong-v6`（D4）并写本次 model repo
+  （断点备份）；细粒度 token 要把这三个 repo 都包含进去。
+- `prepare_phase0_data` 在 shards 已完整且与本次 `years` / `max_games` /
+  `train_ratio` 一致时也会跳过转换；不一致会要求 `force_rebuild=True`，不会
+  静默复用另一套选择切出的 shards。训练端建议直接用 `restore_phase0_shards`，
+  语义更明确。
+
+本仓库 2026-12-01 的最终 Kaggle sync 曾只上传了 npz/progress、漏掉最终 manifest。
+恢复时已按上传的 shard 逐 split 统计唯一 `game_id`，确认 train=57,000、val=3,000
+与 60k newest/95-5 选择完全一致，并用 `progress.json` + `round_num` 连续性重建
+manifest；root manifest 带 `"reconstructed": true`。重建结果：train 602,536/602,550
+clean（99.9977%），val 24,178/24,179 clean（99.9959%），均高于 99.5% 门槛。
 
 `--v6-checkpoint-dir` 用于文档要求的 Dimension 4：与冻结的 V6 BC 检查点做
 Duplicate 1v3 对比。若暂时没有该目录，可以用 `--skip-selfplay-gate` 做训练冒烟，

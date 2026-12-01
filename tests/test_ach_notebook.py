@@ -34,8 +34,10 @@ def _write_split(
     split_dir.mkdir(parents=True, exist_ok=True)
     for idx in range(num_shards):
         (split_dir / f"phase0_shard_{idx:05d}.npz").write_bytes(b"x")
+    declared = num_shards if declared_shards is None else declared_shards
     summary = {
-        "num_shards": num_shards if declared_shards is None else declared_shards,
+        "num_shards": declared,
+        "shards_written": [f"phase0_shard_{i:05d}.npz" for i in range(declared)],
         "games_processed": 10,
         "rounds_clean": 20,
         "steps_written": 1000,
@@ -146,9 +148,7 @@ def test_relative_config_paths_resolve_against_repo_dir(tmp_path: Path) -> None:
     assert cfg.v6_checkpoint_dir == tmp_path / "repo" / "v6"
 
 
-def test_complete_prebuilt_shards_skip_tenhou_conversion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_complete_prebuilt_shards_skip_tenhou_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import ach.notebook as notebook
 
     cfg = _cfg(tmp_path, download=False)
@@ -184,7 +184,7 @@ def test_restore_phase0_shards_downloads_and_verifies(tmp_path: Path, monkeypatc
 
     cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-shards")
 
-    def fake_restore(cfg, *, force=False):
+    def fake_restore(cfg, *, force=False, **kwargs):
         _write_split(cfg.shard_dir, "train", 2)
         _write_split(cfg.shard_dir, "val", 1)
         return [cfg.shard_dir / "train" / "manifest.json"]
@@ -197,14 +197,12 @@ def test_restore_phase0_shards_downloads_and_verifies(tmp_path: Path, monkeypatc
     assert notebook.shards_complete(cfg)
 
 
-def test_hf_restore_only_fails_instead_of_converting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_hf_restore_only_fails_instead_of_converting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import ach.hf_sync as hf
     import ach.notebook as notebook
 
     cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-shards", hf_restore_only=True, download=False)
-    monkeypatch.setattr(hf, "restore_phase0_shards_from_hf", lambda cfg, *, force=False: [])
+    monkeypatch.setattr(hf, "download_phase0_shards", lambda cfg, **kwargs: [])
     monkeypatch.setattr(
         notebook,
         "_run_module",
@@ -218,3 +216,69 @@ def test_hf_restore_only_fails_instead_of_converting(
 def test_hf_restore_only_requires_shard_repo(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="hf_restore_only"):
         _cfg(tmp_path, hf_restore_only=True)
+
+
+def test_complete_shards_with_different_selection_raise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ach.notebook as notebook
+
+    cfg = _cfg(tmp_path, max_games=60_000, download=False)
+    _write_split(cfg.shard_dir, "train", 2)
+    _write_split(cfg.shard_dir, "val", 1)
+    (cfg.shard_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "years": [2024, 2025, 2026],
+                "selection": {
+                    "policy": "newest",
+                    "max_games": 120_000,
+                    "selected_refs": 120_000,
+                    "train_refs": 114_000,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        notebook,
+        "_run_module",
+        lambda *args, **kwargs: pytest.fail("a mismatched complete set must not silently train"),
+    )
+
+    with pytest.raises(RuntimeError, match="different selection"):
+        notebook.prepare_phase0_data(cfg)
+
+
+def test_force_rebuild_does_not_reuse_complete_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ach.notebook as notebook
+
+    cfg = _cfg(tmp_path, force_rebuild=True, download=False)
+    _write_split(cfg.shard_dir, "train", 2)
+    _write_split(cfg.shard_dir, "val", 1)
+    calls: list[list[str]] = []
+
+    def fake_run(module, argv, *, dry_run=False):
+        calls.append([str(a) for a in argv])
+        (cfg.shard_dir / "manifest.json").write_text(
+            json.dumps({"train": {"num_shards": 2}, "val": {"num_shards": 1}}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(notebook, "_run_module", fake_run)
+
+    manifest = notebook.prepare_phase0_data(cfg)
+
+    assert calls and "--force" in calls[0]
+    assert manifest["train"]["num_shards"] == 2
+
+
+def test_dry_run_restore_only_prints_plan_instead_of_raising(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ach.notebook as notebook
+
+    cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-shards", hf_restore_only=True)
+    monkeypatch.setattr(
+        notebook,
+        "_run_module",
+        lambda *args, **kwargs: pytest.fail("restore-only dry run must not plan a conversion"),
+    )
+
+    assert notebook.prepare_phase0_data(cfg, dry_run=True) == {}

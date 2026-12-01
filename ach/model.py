@@ -361,6 +361,7 @@ class SovereignNextNet(nn.Module):
         priv_opp_hands: Optional[jnp.ndarray] = None,
         priv_opp_red: Optional[jnp.ndarray] = None,
         priv_live_wall: Optional[jnp.ndarray] = None,
+        freeze_backbone: bool = False,
     ) -> Dict[str, jnp.ndarray]:
         cfg = self.cfg
         kw = compute_layer_kwargs(cfg.compute_dtype)
@@ -474,13 +475,14 @@ class SovereignNextNet(nn.Module):
         # Rank is suit-invariant, so symmetrize the flat belief over the six
         # man/pin/sou permutations before the global Dense.  This keeps the
         # student head exactly invariant under the 6x augmentation.
+        h_pub_for_student = jax.lax.stop_gradient(h_pub) if freeze_backbone else h_pub
         belief_probs_sg = jax.lax.stop_gradient(belief_probs)
         belief_probs_sym = jnp.mean(
             jnp.take(belief_probs_sg, INV_PERM_TABLE_6, axis=1), axis=1
         )  # [B, 34, 4]
         belief_probs_flat = belief_probs_sym.reshape((h_pub.shape[0], NUM_TILES * 4))
         tenpai_probs_sg = jax.lax.stop_gradient(tenpai_probs)
-        stu_in = jnp.concatenate([h_pub, belief_probs_flat, tenpai_probs_sg], axis=-1)
+        stu_in = jnp.concatenate([h_pub_for_student, belief_probs_flat, tenpai_probs_sg], axis=-1)
         stu_h = nn.gelu(
             nn.LayerNorm(dtype=jnp.float32)(nn.Dense(cfg.value_hidden_dim, name="student_val_fc1", **kw)(stu_in))
         )
@@ -503,7 +505,8 @@ class SovereignNextNet(nn.Module):
 
         # 4D. Teacher Value Head (Gradient Isolation Wall #2: sg on h_pub & h_spatial!)
         if priv_opp_hands is not None and priv_opp_red is not None and priv_live_wall is not None:
-            h_sp_for_teacher = _scale_gradient(h_spatial, cfg.teacher_backbone_grad_scale)
+            tea_grad_scale = 0.0 if freeze_backbone else cfg.teacher_backbone_grad_scale
+            h_sp_for_teacher = _scale_gradient(h_spatial, tea_grad_scale)
             h_priv = PrivObsEncoder(
                 channels=cfg.priv_channels,
                 num_blocks=cfg.priv_blocks,
@@ -518,7 +521,7 @@ class SovereignNextNet(nn.Module):
                 public_spatial=sp_in_f32,
                 h_spatial_for_teacher=h_sp_for_teacher,
             )
-            h_pub_for_teacher = _scale_gradient(h_pub, cfg.teacher_backbone_grad_scale)
+            h_pub_for_teacher = _scale_gradient(h_pub, tea_grad_scale)
             tea_in = jnp.concatenate([h_pub_for_teacher, h_priv], axis=-1)
             tea_h = nn.gelu(
                 nn.LayerNorm(dtype=jnp.float32)(nn.Dense(cfg.value_hidden_dim, name="teacher_val_fc1", **kw)(tea_in))

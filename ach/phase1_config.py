@@ -1,0 +1,185 @@
+"""Configuration dataclasses and five-dimensional pass gates for Sovereign-Next Phase 1.
+
+Phase 1 locks down:
+1. Offline-online feature parity + pure-JAX zero-recompile on-policy rollout throughput.
+2. Honest 128 x 4 fixed-wall duplicate evaluation engine (with persisted 24-kyoku wall pool).
+3. Frozen offline 12-dim macro-table potential distribution p_Phi(M) in Delta^4.
+4. Frozen-backbone dual-critic warmup via Rao-Blackwell Simplex TD(lambda) & Teacher -> Student distillation.
+5. Empty-run sparse-reward GAE probe (gamma=1.0, zero double-counting).
+
+Defaults are tuned specifically for Google Colab TPU v5e-1 (single chip, 15.75 GB HBM, bf16 MXU).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal, Tuple
+
+from ach.config import TENHOU_PHOENIX_7D_POINTS
+
+# Normalized Tenhou Phoenix 7d points: (90, 45, 0, -135) / 90 = (1.0, 0.5, 0.0, -1.5)
+NORMALIZED_7D_POINTS: Tuple[float, float, float, float] = (1.0, 0.5, 0.0, -1.5)
+
+
+@dataclass(frozen=True)
+class MacroPhiConfig:
+    """Frozen 12-dim macro-table MLP p_Phi(M) -> Delta^4 (~10.5k params)."""
+
+    feature_dim: int = 12
+    hidden_dim: int = 96
+    num_layers: int = 3
+    batch_size: int = 4096
+    learning_rate: float = 3e-3
+    min_learning_rate: float = 1e-4
+    weight_decay: float = 1e-4
+    epochs: int = 8
+    opening_min_rem_wall: int = 68  # Kyoku-start filter (rem_wall in [68, 70])
+    max_train_samples: int = 1_500_000
+    max_val_samples: int = 200_000
+    seed: int = 42
+
+
+@dataclass(frozen=True)
+class RolloutConfig:
+    """Pure-JAX zero-recompile on-policy rollout config (tuned for Colab TPU v5e-1)."""
+
+    num_envs: int = 64  # Fits comfortably in 15.75 GB HBM; auto-halves on compile OOM
+    rollout_steps: int = 256  # T = 256 steps per lax.scan; all 4 seats collected on-policy
+    chunks_per_update: int = 2  # 2 * 64 * 256 = 32,768 active decisions/update (~131k w/ 4-seat density)
+    temperature: float = 1.0  # Strictly stochastic sampling (T=1.0), NEVER greedy argmax
+    auto_skip_forced: bool = True  # Skip trivial 1-legal-action steps inside env.step
+    reset_mode: Literal["gated", "select"] = "gated"
+    stagger_envs: bool = True  # Desync initial hanchans across East-1..South-4
+    seed: int = 42
+
+
+@dataclass(frozen=True)
+class DuplicateEvalConfig:
+    """128 walls x 4 seat rotations = 512 games honest fixed-wall duplicate evaluation."""
+
+    num_walls: int = 128
+    max_kyokus_per_wall: int = 24  # Covers renchan/exhaustive-draw marathons
+    max_steps_per_game: int = 2400
+    chunk_walls: int = 16  # 16 * 4 = 64 lanes per launch; auto-halves on TPU compile OOM
+    temperature: float = 1.0
+    greedy: bool = False  # Stochastic self-check yields theoretical SE_dup in [2.8, 4.5] pt
+    rank_points: Tuple[float, float, float, float] = TENHOU_PHOENIX_7D_POINTS
+    bootstrap_samples: int = 10_000
+    wall_pool_seed: int = 20260401
+    play_seed: int = 42
+
+
+@dataclass(frozen=True)
+class WarmupTrainConfig:
+    """Frozen-backbone Dual Critic warmup hyperparameters (Section 4 of ach_arch_phase1.md)."""
+
+    num_updates: int = 80  # Doc: 60..100 updates (~5-10 min on Colab TPU v5e-1)
+    num_minibatches: int = 16
+    update_epochs: int = 2
+    learning_rate: float = 3e-4
+    min_learning_rate: float = 3e-5
+    warmup_updates: int = 10
+    adam_b1: float = 0.9
+    adam_b2: float = 0.98
+    weight_decay: float = 1e-4
+    grad_clip_norm: float = 0.5
+    # Simplex TD(lambda) & Rao-Blackwell blending weights
+    lambda_v: float = 0.95
+    alpha_rb_east: float = 0.30
+    alpha_rb_south13: float = 0.15
+    alpha_rb_south4: float = 0.0
+    # Phase 1 loss weights: CE(tea, targ) + 0.35*CE(stu, targ) + 0.65*CE(stu, sg(tea))
+    student_target_weight: float = 0.35
+    student_distill_weight: float = 0.65
+    teacher_tenpai_aux_weight: float = 0.05
+    # Empty-run GAE probe settings (strictly sparse terminal reward, gamma=1.0)
+    gae_gamma: float = 1.0
+    gae_lambda: float = 0.96
+    gae_rank_points: Tuple[float, float, float, float] = NORMALIZED_7D_POINTS
+    # Validation rollout & logging
+    val_rollout_steps: int = 512
+    log_every: int = 10
+    checkpoint_every: int = 20
+    seed: int = 42
+
+
+@dataclass(frozen=True)
+class Phase1GateConfig:
+    """Five-dimensional quantitative Phase 1 pass gate (Section 5 of ach_arch_phase1.md)."""
+
+    # 1. Infrastructure & throughput
+    max_parity_abs_err: float = 1e-5
+    min_rollout_sps: float = 3500.0
+    max_swap_overhead_frac: float = 0.05
+    # 2. 128 x 4 duplicate eval self-check (Phase0-BC vs 3x Phase0-BC)
+    max_dup_pt_abs_bias: float = 1.5
+    dup_avg_rank_range: Tuple[float, float] = (2.47, 2.53)
+    dup_se_range: Tuple[float, float] = (2.8, 4.5)
+    max_dup_eval_sec: float = 90.0
+    # 3. Frozen offline macro potential p_Phi(M)
+    macro_phi_ce_range: Tuple[float, float] = (0.95, 1.08)
+    max_macro_phi_south4_ce: float = 0.65
+    max_macro_phi_ece: float = 0.015
+    max_macro_phi_perm_err: float = 1e-3
+    # 4. Dual Critic online warmup accuracy
+    max_student_rank_ce: float = 1.20
+    max_student_mean_bias: float = 2.0  # |E[V_pub] - C/4| in Tenhou pt scale
+    student_cal_slope_range: Tuple[float, float] = (0.85, 1.15)
+    max_policy_drift: float = 0.0  # Strictly zero-bit policy drift
+    # 5. Empty-run sparse-reward GAE probe (gamma=1.0, normalized w_pt=[1, 0.5, 0, -1.5])
+    max_gae_adv_abs_mean: float = 0.015
+    gae_adv_std_range: Tuple[float, float] = (0.15, 0.35)
+    # Optional switches for CPU smoke / CI runs
+    enforce_tpu_speed_gates: bool = True
+
+
+@dataclass(frozen=True)
+class Phase1Config:
+    """Top-level Sovereign-Next Phase 1 configuration bundle."""
+
+    env_name: Literal["red_4p"] = "red_4p"
+    macro_phi: MacroPhiConfig = field(default_factory=MacroPhiConfig)
+    rollout: RolloutConfig = field(default_factory=RolloutConfig)
+    dup_eval: DuplicateEvalConfig = field(default_factory=DuplicateEvalConfig)
+    warmup: WarmupTrainConfig = field(default_factory=WarmupTrainConfig)
+    gate: Phase1GateConfig = field(default_factory=Phase1GateConfig)
+
+    @classmethod
+    def tiny(cls) -> "Phase1Config":
+        """Lightweight preset for CPU unit tests and fast end-to-end smoke checks."""
+        return cls(
+            macro_phi=MacroPhiConfig(
+                hidden_dim=32,
+                num_layers=2,
+                batch_size=32,
+                epochs=2,
+                opening_min_rem_wall=0,
+                max_train_samples=500,
+                max_val_samples=200,
+            ),
+            rollout=RolloutConfig(
+                num_envs=4,
+                rollout_steps=16,
+                chunks_per_update=1,
+                stagger_envs=False,
+            ),
+            dup_eval=DuplicateEvalConfig(
+                num_walls=2,
+                max_kyokus_per_wall=8,
+                max_steps_per_game=60,
+                chunk_walls=2,
+                bootstrap_samples=200,
+            ),
+            warmup=WarmupTrainConfig(
+                num_updates=2,
+                num_minibatches=2,
+                update_epochs=1,
+                warmup_updates=1,
+                val_rollout_steps=16,
+                log_every=1,
+                checkpoint_every=1,
+            ),
+            gate=Phase1GateConfig(
+                enforce_tpu_speed_gates=False,
+            ),
+        )

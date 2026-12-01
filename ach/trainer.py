@@ -427,7 +427,14 @@ def _run_training_loop(
     resume_skip: int,
     history: List[Dict[str, float]],
 ) -> Tuple[Any, Any, Any, int, float, int, Any, Dict[str, float], int, bool, List[Dict[str, float]]]:
-    stopped_early = False
+    stopped_early = no_improve_count >= int(cfg.train.early_stop_patience)
+    if stopped_early and verbose:
+        print(
+            f"[Phase0] Resumed checkpoint already reached early stopping "
+            f"(step={step}, best_step={best_step}, best_val_policy_nll={best_val_nll:.4f}); "
+            "proceeding directly to final evaluation & bundle export.",
+            flush=True,
+        )
     train_m_sum: Optional[Dict[str, jnp.ndarray]] = None
     train_m_count = 0
     interval_t0 = time.perf_counter()

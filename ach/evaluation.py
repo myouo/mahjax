@@ -696,6 +696,16 @@ def rotate_initial_state(state: Any, shift: jax.Array) -> Any:
     )
 
 
+def _is_compile_oom(exc: BaseException) -> bool:
+    """True for XLA's compile-time HBM exhaustion (TPU E1000 / device OOM)."""
+    message = str(exc)
+    return (
+        isinstance(exc, Exception)
+        and "RESOURCE_EXHAUSTED" in message
+        and ("memory" in message.lower() or "oom" in message.lower())
+    )
+
+
 def evaluate_closed_loop_selfplay(
     model_cfg: ModelConfig,
     params: Any,
@@ -703,28 +713,40 @@ def evaluate_closed_loop_selfplay(
     temperature: float = 1.0,
     greedy: bool = False,
     max_steps_per_game: int = 2400,
-    chunk_games: int = 64,
+    chunk_games: int = 16,
     seed: int = 0,
 ) -> Dict[str, float]:
     """Dimension 4: Closed-loop JAX 4x BC self-play over `num_walls x 4` full-hanchan games.
 
+    - Uses a single batched `while_loop` outside `vmap` (no `lax.cond` inside `vmap` and
+      one batched `model.apply` per step), preventing TPU E1000 CompileTimeHbmOom and
+      exiting each chunk as soon as all lanes terminate.
+    - Automatically halves `chunk_games` on XLA compile-time HBM OOM.
     - Uses exact single-fire round-boundary detection under `round_end="auto"`.
     - Tracks `round_had_ron` so double-ron increments `wins` by 2 and `deal_ins` by 1.
     - Plays each wall from all four seat orientations (`rotate_initial_state`),
       matching the doc's `128 walls x 4 orientations = 512 games`.
-    - Uses fixed static `chunk_games` padding so XLA compiles only once.
     """
     model = SovereignNextNet(cfg=model_cfg)
     env = mahjax.make("red_4p", round_mode="half", observe_type="dict", round_end="auto")
     temp = jnp.float32(max(float(temperature), 1e-4))
+    max_steps = int(max_steps_per_game)
 
-    def _run_one_game(init_key: jax.Array, play_key: jax.Array, shift: jax.Array):
-        init_state = rotate_initial_state(env.init(init_key), shift)
+    @jax.jit
+    def _run_chunk(init_keys: jax.Array, play_keys: jax.Array, shifts: jax.Array):
+        lanes = init_keys.shape[0]
+        init_states = jax.vmap(lambda k, s: rotate_initial_state(env.init(k), s))(init_keys, shifts)
 
-        def step_fn(carry, _):
+        def cond_fn(carry):
+            states, _, step_idx, *_ = carry
+            done = states.terminated | states.truncated
+            return jnp.any(~done) & (step_idx < max_steps)
+
+        def body_fn(carry):
             (
-                state,
-                rng,
+                states,
+                rngs,
+                step_idx,
                 rounds,
                 wins,
                 deal_ins,
@@ -736,47 +758,52 @@ def evaluate_closed_loop_selfplay(
                 round_dealt,
                 round_aborted,
             ) = carry
-            rng, k_act, k_step = jax.random.split(rng, 3)
-            done = state.terminated | state.truncated
-            clean_st = clean_auto_reset_state(state)
-            pub = encode_public_obs(clean_st)
+            split_keys = jax.vmap(lambda k: jax.random.split(k, 3))(rngs)
+            next_rngs, k_acts, k_steps = split_keys[:, 0], split_keys[:, 1], split_keys[:, 2]
+
+            done = states.terminated | states.truncated
+            clean_st = jax.vmap(clean_auto_reset_state)(states)
+            pub = jax.vmap(encode_public_obs)(clean_st)
             logits = model.apply(
                 params,
-                spatial_obs=pub["spatial_obs"][None, ...],
-                event_tokens=pub["event_tokens"][None, ...],
-                event_mask=pub["event_mask"][None, ...],
-            )["policy_logits"][0]
+                spatial_obs=pub["spatial_obs"],
+                event_tokens=pub["event_tokens"],
+                event_mask=pub["event_mask"],
+            )["policy_logits"]
             masked = jnp.where(pub["legal_mask"], logits / temp, NEG_INF)
-            act = (
-                jnp.argmax(masked).astype(jnp.int32)
+            acts = (
+                jnp.argmax(masked, axis=-1).astype(jnp.int32)
                 if greedy
-                else jax.random.categorical(k_act, masked).astype(jnp.int32)
+                else jax.vmap(jax.random.categorical)(k_acts, masked).astype(jnp.int32)
             )
-            next_state = jax.lax.cond(
-                done,
-                lambda: state,
-                lambda: env.step(state, act, k_step),
+            raw_next = jax.vmap(env.step)(states, acts, k_steps)
+            next_states = jax.tree_util.tree_map(
+                lambda old, new: jnp.where(
+                    done.reshape((-1,) + (1,) * (old.ndim - 1)), old, new
+                ),
+                states,
+                raw_next,
             )
 
             # Under round_end="auto", the terminating step immediately advances round/honba or sets terminated=True.
             round_ended = (~done) & (
-                (next_state.round_state.round != state.round_state.round)
-                | (next_state.round_state.honba != state.round_state.honba)
-                | next_state.terminated
+                (next_states.round_state.round != states.round_state.round)
+                | (next_states.round_state.honba != states.round_state.honba)
+                | next_states.terminated
             )
-            is_win_act = (~done) & ((act == Action.TSUMO) | (act == Action.RON))
-            is_ron_act = (~done) & (act == Action.RON)
+            is_win_act = (~done) & ((acts == Action.TSUMO) | (acts == Action.RON))
+            is_ron_act = (~done) & (acts == Action.RON)
             # 三家和: the 3rd RON on the same discard voids the round. It pays nothing,
             # so it must not count as a win/deal-in (the dealer just repeats the hand).
             is_triple_ron = (
-                is_ron_act & (jnp.sum(state.pending_winners.astype(jnp.int32)) >= 2)
+                is_ron_act & (jnp.sum(states.pending_winners.astype(jnp.int32), axis=-1) >= 2)
             )
             is_ron_act = is_ron_act & ~is_triple_ron
             is_win_act = is_win_act & ~is_triple_ron
             had_ron_now = round_had_ron | is_ron_act
 
-            r_cnt = jnp.where(round_ended, jnp.sum(state.players.riichi.astype(jnp.int32)), 0)
-            m_cnt = jnp.where(round_ended, jnp.sum((~state.players.is_hand_concealed).astype(jnp.int32)), 0)
+            r_cnt = jnp.where(round_ended, jnp.sum(states.players.riichi.astype(jnp.int32), axis=-1), 0)
+            m_cnt = jnp.where(round_ended, jnp.sum((~states.players.is_hand_concealed).astype(jnp.int32), axis=-1), 0)
 
             rounds = rounds + round_ended.astype(jnp.int32)
             # Include the action that just ended the round before committing.
@@ -798,8 +825,9 @@ def evaluate_closed_loop_selfplay(
             next_round_had_ron = jnp.where(round_ended, jnp.bool_(False), had_ron_now)
             next_round_aborted = jnp.where(round_ended, jnp.bool_(False), round_aborted | is_triple_ron)
             return (
-                next_state,
-                rng,
+                next_states,
+                next_rngs,
+                step_idx + jnp.int32(1),
                 rounds,
                 wins,
                 deal_ins,
@@ -810,24 +838,28 @@ def evaluate_closed_loop_selfplay(
                 next_round_wins,
                 next_round_dealt,
                 next_round_aborted,
-            ), None
+            )
 
+        z_i32 = jnp.zeros((lanes,), dtype=jnp.int32)
+        z_bool = jnp.zeros((lanes,), dtype=jnp.bool_)
         init_carry = (
-            init_state,
-            play_key,
+            init_states,
+            play_keys,
             jnp.int32(0),
-            jnp.int32(0),
-            jnp.int32(0),
-            jnp.int32(0),
-            jnp.int32(0),
-            jnp.int32(0),
-            jnp.bool_(False),
-            jnp.int32(0),
-            jnp.bool_(False),
-            jnp.bool_(False),
+            z_i32,
+            z_i32,
+            z_i32,
+            z_i32,
+            z_i32,
+            z_i32,
+            z_bool,
+            z_i32,
+            z_bool,
+            z_bool,
         )
         (
-            final_state,
+            final_states,
+            _,
             _,
             rounds,
             wins,
@@ -839,10 +871,9 @@ def evaluate_closed_loop_selfplay(
             _,
             _,
             _,
-        ), _ = jax.lax.scan(step_fn, init_carry, None, length=max_steps_per_game)
-        return final_state.terminated, rounds, wins, deal_ins, riichis, melds, triple_rons
+        ) = jax.lax.while_loop(cond_fn, body_fn, init_carry)
+        return final_states.terminated, rounds, wins, deal_ins, riichis, melds, triple_rons
 
-    run_batch = jax.jit(jax.vmap(_run_one_game))
     num_games = int(num_walls) * 4
     master = jax.random.PRNGKey(int(seed))
     k_walls, k_plays = jax.random.split(master)
@@ -852,27 +883,38 @@ def evaluate_closed_loop_selfplay(
     play_keys = jax.random.split(k_plays, num_games)
 
     static_chunk = min(max(1, int(chunk_games)), num_games)
-    tot_finished = tot_rounds = tot_wins = tot_deal_ins = tot_riichis = tot_melds = tot_triple = 0
-
-    for start in range(0, num_games, static_chunk):
-        end = min(start + static_chunk, num_games)
-        cnt = end - start
-        wk = wall_keys[start:end]
-        pk = play_keys[start:end]
-        sk = seat_shifts[start:end]
-        if cnt < static_chunk:
-            pad_n = static_chunk - cnt
-            wk = jnp.concatenate([wk, jnp.repeat(wk[-1:], pad_n, axis=0)], axis=0)
-            pk = jnp.concatenate([pk, jnp.repeat(pk[-1:], pad_n, axis=0)], axis=0)
-            sk = jnp.concatenate([sk, jnp.repeat(sk[-1:], pad_n, axis=0)], axis=0)
-        fin, rds, ws, dis, rcs, mds, trs = jax.device_get(run_batch(wk, pk, sk))
-        tot_finished += int(np.sum(fin[:cnt]))
-        tot_rounds += int(np.sum(rds[:cnt]))
-        tot_wins += int(np.sum(ws[:cnt]))
-        tot_deal_ins += int(np.sum(dis[:cnt]))
-        tot_riichis += int(np.sum(rcs[:cnt]))
-        tot_melds += int(np.sum(mds[:cnt]))
-        tot_triple += int(np.sum(trs[:cnt]))
+    while True:
+        try:
+            tot_finished = tot_rounds = tot_wins = tot_deal_ins = tot_riichis = tot_melds = tot_triple = 0
+            for start in range(0, num_games, static_chunk):
+                end = min(start + static_chunk, num_games)
+                cnt = end - start
+                wk = wall_keys[start:end]
+                pk = play_keys[start:end]
+                sk = seat_shifts[start:end]
+                if cnt < static_chunk:
+                    pad_n = static_chunk - cnt
+                    wk = jnp.concatenate([wk, jnp.repeat(wk[-1:], pad_n, axis=0)], axis=0)
+                    pk = jnp.concatenate([pk, jnp.repeat(pk[-1:], pad_n, axis=0)], axis=0)
+                    sk = jnp.concatenate([sk, jnp.repeat(sk[-1:], pad_n, axis=0)], axis=0)
+                fin, rds, ws, dis, rcs, mds, trs = jax.device_get(_run_chunk(wk, pk, sk))
+                tot_finished += int(np.sum(fin[:cnt]))
+                tot_rounds += int(np.sum(rds[:cnt]))
+                tot_wins += int(np.sum(ws[:cnt]))
+                tot_deal_ins += int(np.sum(dis[:cnt]))
+                tot_riichis += int(np.sum(rcs[:cnt]))
+                tot_melds += int(np.sum(mds[:cnt]))
+                tot_triple += int(np.sum(trs[:cnt]))
+            break
+        except Exception as exc:
+            if static_chunk <= 1 or not _is_compile_oom(exc):
+                raise
+            smaller = max(1, static_chunk // 2)
+            print(
+                f"[Phase0:D4] self-play compile OOM at chunk_games={static_chunk}; retrying with {smaller}",
+                flush=True,
+            )
+            static_chunk = smaller
 
     player_rounds = max(tot_rounds * 4, 1)
     return {
@@ -894,7 +936,7 @@ def evaluate_duplicate_vs_v6(
     num_walls: int = 128,
     temperature: float = 1.0,
     seed: int = 0,
-    chunk_walls: int = 16,
+    chunk_walls: int = 8,
     greedy: bool = True,
 ) -> Dict[str, float]:
     """Doc-required D4: paired fixed-wall Duplicate 1v3 vs the frozen v6 BC checkpoint.
@@ -981,12 +1023,25 @@ def evaluate_duplicate_vs_v6(
         seed=int(seed),
         greedy=bool(greedy),
     )
-    dup = evaluate_duplicate_1v3(
-        candidate_actor,
-        base_actor,
-        cfg=eval_cfg,
-        chunk_walls=int(chunk_walls),
-    )
+    cur_chunk = min(max(1, int(chunk_walls)), int(num_walls))
+    while True:
+        try:
+            dup = evaluate_duplicate_1v3(
+                candidate_actor,
+                base_actor,
+                cfg=eval_cfg,
+                chunk_walls=cur_chunk,
+            )
+            break
+        except Exception as exc:
+            if cur_chunk <= 1 or not _is_compile_oom(exc):
+                raise
+            smaller = max(1, cur_chunk // 2)
+            print(
+                f"[Phase0:D4] duplicate-vs-v6 compile OOM at chunk_walls={cur_chunk}; retrying with {smaller}",
+                flush=True,
+            )
+            cur_chunk = smaller
     pt_mean = float(dup.get("tenhou_pt_mean", float("nan")))
     pt_ci = float(dup.get("tenhou_pt_ci95", float("nan")))
     return {

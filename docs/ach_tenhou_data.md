@@ -164,14 +164,40 @@ Notebook 的 `Phase0RunConfig` 提供两组可选的 HF Hub 同步，逻辑在 `
   本地训练继续。
 - 首次上传会按 `hf_private=True` 创建私有 repo；notebook 默认使用
   `myouo/sovereign-mahjong-ach-phase0`，改成自己的 repo id 或设为 `None` 可关闭。
-- 要完全从零开始一次新实验，请换一个新的 `hf_repo` 或设 `resume=False`；
-  否则同一个 repo 上的旧 checkpoint 会被恢复并续训。
+- 要从零开始一次新 run：同时换新的 `out_dir` 和**全新的** `hf_repo`，
+  `resume=True` 只会在新 run 内续训；复用旧 repo 会恢复旧 checkpoint。
+  也可以 `resume=False` 配合新 `out_dir`。
 
 ```bash
 # 可选：完全在 CLI/脚本里使用同一套同步
 python -c "from ach.notebook import Phase0RunConfig; from ach.hf_sync import sync_phase0_to_hf; \
 cfg=Phase0RunConfig(hf_repo='myouo/sovereign-mahjong-ach-phase0'); sync_phase0_to_hf(cfg)"
 ```
+
+### 5.2 直接使用 Kaggle 已切好的 shards（Colab 不回切）
+
+Kaggle 转换 notebook 完成后，训练端只需要 restore + train，不需要 Tenhou tar：
+
+```python
+from ach.notebook import Phase0RunConfig, restore_phase0_shards, train_phase0_pipeline
+
+cfg = Phase0RunConfig.for_runtime(
+    hf_shard_repo="myouo/tenhou-ach-phase0-shards",
+    hf_restore_only=True,
+    download=False,
+)
+restore_phase0_shards(cfg)   # 校验 train/val manifest + shard 数，不下载 tar
+train_phase0_pipeline(cfg)
+```
+
+- `restore_phase0_shards` 只下载 `train/`、`val/` 和根 `manifest.json`，并逐个 split
+  检查 `manifest.summary.num_shards` 与磁盘上的 `phase0_shard_*.npz` 数量一致；
+  不完整会直接报错，不会 fallback 到重新转换。
+- 下载可续传：`download_phase0_shards` 只有在 train/val 两个 split 都完整时才跳过；
+  中途断掉的下载会由 `snapshot_download` 继续补齐。
+- Colab 上需要 `HF_TOKEN` 对该私有 dataset repo 有读权限，磁盘预留 ≥25 GB。
+- `prepare_phase0_data` 在 shards 已完整时也会跳过转换；但训练端建议直接用
+  `restore_phase0_shards`，语义更明确。
 
 `--v6-checkpoint-dir` 用于文档要求的 Dimension 4：与冻结的 V6 BC 检查点做
 Duplicate 1v3 对比。若暂时没有该目录，可以用 `--skip-selfplay-gate` 做训练冒烟，

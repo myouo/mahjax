@@ -11,6 +11,7 @@ Colab session can pull them instead of rebuilding ~19 GB from Tenhou tars.
 
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -225,6 +226,32 @@ def upload_phase0_shards(
     }
 
 
+def _split_complete(split_dir: Path) -> bool:
+    manifest = _load_json_file(split_dir / "manifest.json")
+    if not isinstance(manifest, dict) or not manifest.get("completed"):
+        return False
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        return False
+    expected = int(summary.get("num_shards", -1))
+    if expected <= 0:
+        return False
+    return sum(1 for _ in split_dir.glob("phase0_shard_*.npz")) == expected
+
+
+def _local_shards_complete(root: Path) -> bool:
+    return _split_complete(root / "train") and _split_complete(root / "val")
+
+
+def _load_json_file(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def download_phase0_shards(
     cfg: "Phase0RunConfig",
     *,
@@ -232,15 +259,15 @@ def download_phase0_shards(
     repo_id: Optional[str] = None,
     force: bool = False,
 ) -> List[Path]:
-    """Restore train/val shards from a dataset repo when the local manifest is absent."""
+    """Restore train/val shards from a dataset repo, resuming partial downloads."""
     from huggingface_hub import HfApi, snapshot_download
 
     repo = repo_id or cfg.hf_shard_repo
     if not repo:
         raise ValueError("hf_shard_repo is empty; set Phase0RunConfig.hf_shard_repo to a HF dataset repo id")
     root = Path(cfg.shard_dir)
-    if (root / "manifest.json").is_file() and not force:
-        print(f"[hf] local shards exist; keeping them: {root}")
+    if _local_shards_complete(root) and not force:
+        print(f"[hf] local train/val shards are complete; keeping them: {root}")
         return []
 
     tok = _require_token(token, cfg.hf_token_secret)

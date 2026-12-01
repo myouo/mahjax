@@ -70,6 +70,7 @@ class Phase0RunConfig:
     hf_token_secret: str = "HF_TOKEN"
     hf_sync_interval_sec: int = 600
     hf_shard_repo: Optional[str] = None
+    hf_restore_only: bool = False
     extra_prepare_args: Tuple[str, ...] = ()
     extra_train_args: Tuple[str, ...] = ()
 
@@ -118,6 +119,8 @@ class Phase0RunConfig:
             raise ValueError("train_ratio must be in (0, 1)")
         if self.skip_selfplay_gate and self.fail_on_gate:
             raise ValueError("skip_selfplay_gate and fail_on_gate are mutually exclusive")
+        if self.hf_restore_only and not self.hf_shard_repo:
+            raise ValueError("hf_restore_only=True requires hf_shard_repo")
         if int(self.hf_sync_interval_sec) < 10:
             raise ValueError("hf_sync_interval_sec must be >= 10")
 
@@ -282,6 +285,68 @@ def _print_shard_summary(manifest: Dict[str, Any]) -> None:
         )
 
 
+def _split_complete(split_dir: Path) -> bool:
+    """True when a completed split manifest lists exactly the shards on disk."""
+    manifest = _load_json(split_dir / "manifest.json")
+    if not isinstance(manifest, dict) or not manifest.get("completed"):
+        return False
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        return False
+    expected = int(summary.get("num_shards", -1))
+    if expected <= 0:
+        return False
+    actual = sum(1 for _ in split_dir.glob("phase0_shard_*.npz"))
+    return actual == expected
+
+
+def shards_complete(cfg: Phase0RunConfig) -> bool:
+    """True when train/ and val/ both have a complete, count-consistent manifest."""
+    return _split_complete(cfg.shard_dir / "train") and _split_complete(cfg.shard_dir / "val")
+
+
+def shard_summary(cfg: Phase0RunConfig) -> Dict[str, Any]:
+    """Prefer the root conversion manifest; otherwise synthesize from split manifests."""
+    root = _load_json(cfg.shard_dir / "manifest.json")
+    if isinstance(root, dict) and isinstance(root.get("train"), dict) and isinstance(root.get("val"), dict):
+        return root
+    manifest: Dict[str, Any] = {"selection": {"policy": "restored"}, "train": {}, "val": {}}
+    for split in ("train", "val"):
+        split_manifest = _load_json(cfg.shard_dir / split / "manifest.json") or {}
+        manifest[split] = split_manifest.get("summary", {})
+    return manifest
+
+
+def restore_phase0_shards(
+    cfg: Phase0RunConfig,
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Restore prebuilt train/val shards from HF and verify both splits are complete.
+
+    This is the training-side entry point: it never downloads Tenhou tars or
+    re-runs the converter. Use ``prepare_phase0_data`` only when the shards do
+    not exist yet.
+    """
+    if not cfg.hf_shard_repo:
+        raise ValueError("hf_shard_repo is required to restore prebuilt shards")
+    if shards_complete(cfg) and not force:
+        print("[prepare] local train/val shards are complete; skipping HF restore")
+    else:
+        from ach.hf_sync import restore_phase0_shards_from_hf
+
+        restore_phase0_shards_from_hf(cfg, force=force)
+    if not shards_complete(cfg):
+        raise RuntimeError(
+            f"train/val shards under {cfg.shard_dir} are incomplete after restoring "
+            f"{cfg.hf_shard_repo}; check that the dataset repo has train/ val/ manifests "
+            "and every phase0_shard_*.npz listed by them."
+        )
+    manifest = shard_summary(cfg)
+    _print_shard_summary(manifest)
+    return manifest
+
+
 def prepare_phase0_data(
     cfg: Phase0RunConfig,
     *,
@@ -289,16 +354,27 @@ def prepare_phase0_data(
 ) -> Dict[str, Any]:
     """Download/convert Tenhou archives, then print the shard manifest summary.
 
-    When ``hf_shard_repo`` is set, shards are restored from HF first (if the
-    local manifest is absent) and uploaded after conversion.
+    When ``hf_shard_repo`` is set, shards are restored from HF first. If both
+    splits are already complete, conversion is skipped entirely (no tar
+    download); ``hf_restore_only`` turns an incomplete restore into an error
+    instead of falling back to a full conversion.
     """
     print(f"[prepare] data_dir={cfg.data_dir}")
     print(f"[prepare] shard_dir={cfg.shard_dir}")
-    restored = False
     if not dry_run and cfg.hf_shard_repo:
         from ach.hf_sync import restore_phase0_shards_from_hf
 
-        restored = bool(restore_phase0_shards_from_hf(cfg))
+        restore_phase0_shards_from_hf(cfg)
+    if not dry_run and shards_complete(cfg):
+        print("[prepare] train/val shards are complete; skipping Tenhou conversion")
+        manifest = shard_summary(cfg)
+        _print_shard_summary(manifest)
+        return manifest
+    if cfg.hf_restore_only:
+        raise RuntimeError(
+            f"hf_restore_only=True but train/val shards are incomplete under {cfg.shard_dir}; "
+            f"restore from {cfg.hf_shard_repo} failed or the repo layout is wrong."
+        )
     _run_module("ach.prepare_tenhou", _module_args(cfg.prepare_argv()), dry_run=dry_run)
     if dry_run:
         return {}
@@ -306,7 +382,7 @@ def prepare_phase0_data(
     if manifest is None:
         raise FileNotFoundError(f"missing shard manifest: {cfg.shard_dir / 'manifest.json'}")
     _print_shard_summary(manifest)
-    if cfg.hf_shard_repo and not restored:
+    if cfg.hf_shard_repo:
         from ach.hf_sync import sync_phase0_shards_to_hf
 
         sync_phase0_shards_to_hf(cfg)
@@ -575,7 +651,8 @@ def checkpoint_status(cfg: Phase0RunConfig) -> Dict[str, Any]:
     bundle_manifest = load_phase0_manifest(cfg)
     history = load_phase0_history(cfg)
     status = {
-        "shards_ready": shard_manifest is not None,
+        "shards_ready": shards_complete(cfg),
+        "shards_root_manifest": shard_manifest is not None,
         "bundle_ready": bundle_manifest is not None,
         "checkpoint": str(cfg.checkpoint_path),
         "checkpoint_size": _format_bytes(cfg.checkpoint_path),
@@ -585,7 +662,10 @@ def checkpoint_status(cfg: Phase0RunConfig) -> Dict[str, Any]:
         "hf_repo": cfg.hf_repo,
         "hf_shard_repo": cfg.hf_shard_repo,
     }
-    print(f"[shards] ready={status['shards_ready']} manifest={cfg.shard_dir / 'manifest.json'}")
+    print(
+        f"[shards] ready={status['shards_ready']} dir={cfg.shard_dir} "
+        f"root_manifest={status['shards_root_manifest']}"
+    )
     print(
         f"[bundle] ready={status['bundle_ready']} gate_passed={status['gate_passed']} "
         f"manifest={cfg.bundle_manifest_path}"

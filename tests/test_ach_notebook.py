@@ -2,11 +2,50 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from ach.notebook import Phase0RunConfig
+
+
+def _cfg(tmp_path: Path, **overrides) -> Phase0RunConfig:
+    base = dict(
+        repo_dir=tmp_path / "repo",
+        data_dir=tmp_path / "raw",
+        shard_dir=tmp_path / "shards",
+        out_dir=tmp_path / "out",
+        v6_checkpoint_dir=None,
+    )
+    base.update(overrides)
+    return Phase0RunConfig(**base)
+
+
+def _write_split(
+    root: Path,
+    split: str,
+    num_shards: int,
+    *,
+    declared_shards: int | None = None,
+    completed: bool = True,
+) -> None:
+    split_dir = root / split
+    split_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(num_shards):
+        (split_dir / f"phase0_shard_{idx:05d}.npz").write_bytes(b"x")
+    summary = {
+        "num_shards": num_shards if declared_shards is None else declared_shards,
+        "games_processed": 10,
+        "rounds_clean": 20,
+        "steps_written": 1000,
+        "clean_round_rate": 1.0,
+        "total_mb": 0.5,
+    }
+    (split_dir / "manifest.json").write_text(
+        json.dumps({"completed": completed, "summary": summary}),
+        encoding="utf-8",
+    )
 
 
 def test_phase0_notebook_config_builds_cli_commands(tmp_path: Path) -> None:
@@ -105,3 +144,77 @@ def test_relative_config_paths_resolve_against_repo_dir(tmp_path: Path) -> None:
     assert cfg.shard_dir == tmp_path / "repo" / "shards"
     assert cfg.out_dir == tmp_path / "repo" / "out"
     assert cfg.v6_checkpoint_dir == tmp_path / "repo" / "v6"
+
+
+def test_complete_prebuilt_shards_skip_tenhou_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ach.notebook as notebook
+
+    cfg = _cfg(tmp_path, download=False)
+    _write_split(cfg.shard_dir, "train", 3)
+    _write_split(cfg.shard_dir, "val", 1)
+    monkeypatch.setattr(
+        notebook,
+        "_run_module",
+        lambda *args, **kwargs: pytest.fail("complete shards must not trigger conversion"),
+    )
+
+    manifest = notebook.prepare_phase0_data(cfg)
+
+    assert manifest["train"]["num_shards"] == 3
+    assert manifest["val"]["num_shards"] == 1
+    assert notebook.shards_complete(cfg)
+
+
+def test_shards_complete_requires_matching_shard_count(tmp_path: Path) -> None:
+    import ach.notebook as notebook
+
+    cfg = _cfg(tmp_path)
+    _write_split(cfg.shard_dir, "train", 2)
+    _write_split(cfg.shard_dir, "val", 1, declared_shards=2)
+
+    assert not notebook.shards_complete(cfg)
+    assert not notebook._split_complete(cfg.shard_dir / "val")
+
+
+def test_restore_phase0_shards_downloads_and_verifies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ach.hf_sync as hf
+    import ach.notebook as notebook
+
+    cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-shards")
+
+    def fake_restore(cfg, *, force=False):
+        _write_split(cfg.shard_dir, "train", 2)
+        _write_split(cfg.shard_dir, "val", 1)
+        return [cfg.shard_dir / "train" / "manifest.json"]
+
+    monkeypatch.setattr(hf, "restore_phase0_shards_from_hf", fake_restore)
+
+    manifest = notebook.restore_phase0_shards(cfg)
+
+    assert manifest["train"]["num_shards"] == 2
+    assert notebook.shards_complete(cfg)
+
+
+def test_hf_restore_only_fails_instead_of_converting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ach.hf_sync as hf
+    import ach.notebook as notebook
+
+    cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-shards", hf_restore_only=True, download=False)
+    monkeypatch.setattr(hf, "restore_phase0_shards_from_hf", lambda cfg, *, force=False: [])
+    monkeypatch.setattr(
+        notebook,
+        "_run_module",
+        lambda *args, **kwargs: pytest.fail("restore-only mode must not run conversion"),
+    )
+
+    with pytest.raises(RuntimeError, match="hf_restore_only"):
+        notebook.prepare_phase0_data(cfg)
+
+
+def test_hf_restore_only_requires_shard_repo(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="hf_restore_only"):
+        _cfg(tmp_path, hf_restore_only=True)

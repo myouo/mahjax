@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from ach.hf_sync import (
     Phase0HFUploader,
     download_phase0_bundle,
+    download_phase0_shards,
     upload_phase0_bundle,
     upload_phase0_shards,
 )
@@ -67,6 +69,18 @@ def _write_bundle(cfg: Phase0RunConfig) -> None:
     (cfg.bundle_dir / "train_history.json").write_text("[]", encoding="utf-8")
     (cfg.bundle_dir / "train_checkpoint.pkl").write_bytes(b"checkpoint")
     (cfg.bundle_dir / "ema_params.msgpack").write_bytes(b"ema")
+
+
+def _write_local_shards(root: Path, *, train: int = 2, val: int = 1) -> None:
+    for split, count in (("train", train), ("val", val)):
+        split_dir = root / split
+        split_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(count):
+            (split_dir / f"phase0_shard_{idx:05d}.npz").write_bytes(b"x")
+        (split_dir / "manifest.json").write_text(
+            json.dumps({"completed": True, "summary": {"num_shards": count}}),
+            encoding="utf-8",
+        )
 
 
 def test_upload_bundle_includes_msgpack_and_is_private(tmp_path, monkeypatch):
@@ -174,3 +188,42 @@ def test_hf_repo_blank_disables_sync_and_interval_is_validated(tmp_path):
     assert _cfg(tmp_path, hf_repo="  ").hf_repo is None
     with pytest.raises(ValueError, match="hf_sync_interval_sec"):
         _cfg(tmp_path, hf_sync_interval_sec=5)
+
+
+def test_download_shards_resumes_when_root_manifest_exists_but_splits_do_not(
+    tmp_path, monkeypatch
+):
+    """A root manifest alone is not a completed download (HF may fetch it first)."""
+    import huggingface_hub
+
+    _fake_hf_api(monkeypatch)
+    snapshot_calls: list = []
+
+    def fake_snapshot_download(**kwargs):
+        snapshot_calls.append(kwargs)
+        _write_local_shards(Path(kwargs["local_dir"]))
+        return str(kwargs["local_dir"])
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-data")
+    cfg.shard_dir.mkdir(parents=True)
+    (cfg.shard_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+    files = download_phase0_shards(cfg, token="hf_test")
+
+    assert snapshot_calls
+    assert any(path.name == "phase0_shard_00000.npz" for path in files)
+
+
+def test_download_shards_skips_only_when_both_splits_are_complete(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    cfg = _cfg(tmp_path, hf_shard_repo="owner/ach-data")
+    _write_local_shards(cfg.shard_dir)
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda **kwargs: pytest.fail("complete local shards must not be re-downloaded"),
+    )
+
+    assert download_phase0_shards(cfg, token="hf_test") == []

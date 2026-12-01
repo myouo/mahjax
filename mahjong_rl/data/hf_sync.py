@@ -41,6 +41,14 @@ def resolve_hf_token(
     except Exception:
         pass
     try:
+        from google.colab import userdata  # type: ignore
+
+        sec = userdata.get(secret_name)
+        if sec:
+            return str(sec).strip()
+    except Exception:
+        pass
+    try:
         from huggingface_hub import get_token
 
         cached = get_token()

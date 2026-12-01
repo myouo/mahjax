@@ -69,7 +69,10 @@ def _ensure_python_packages() -> None:
     if hub is None or _version_tuple(hub) < _version_tuple("0.23"):
         _pip_install("huggingface_hub>=0.23")
 
-    _pip_install("pyarrow>=15", "zstandard>=0.23", no_deps=True)
+    for pkg, min_ver in (("pyarrow", "15"), ("zstandard", "0.23")):
+        installed = _installed_version(pkg)
+        if installed is None or _version_tuple(installed) < _version_tuple(min_ver):
+            _pip_install(f"{pkg}>={min_ver}", no_deps=True)
     if _installed_version("matplotlib") is None:
         _pip_install("matplotlib")
 

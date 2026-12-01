@@ -30,7 +30,12 @@ import jax
 import jax.numpy as jnp
 
 from ach.config import ModelConfig
-from ach.features import EVENT_SEQ_LEN, LAST_DRAW_CHANNEL, encode_event_features
+from ach.features import (
+    EVENT_SEQ_LEN,
+    LAST_DRAW_CHANNEL,
+    encode_event_features,
+    encode_event_spatial_features,
+)
 from ach.symmetry import INV_PERM_TABLE_6
 from mahjax.common.constants import RED_FIVE_TILE_TYPES
 from mahjong_rl.models.precision import compute_layer_kwargs, resolve_compute_dtype
@@ -283,10 +288,19 @@ class EventTransformerEncoder(nn.Module):
 
 
 class PrivObsEncoder(nn.Module):
-    """Suit-equivariant encoder for Teacher-only omniscient `priv_obs` (NO ura-dora, NO draw order)."""
+    """Suit-equivariant spatial-aligned encoder for Teacher-only omniscient `priv_obs`.
 
-    channels: int = 64
-    out_dim: int = 192
+    Fuses opponents' concealed hands, red 5s, and live wall WITH public per-tile
+    context (`spatial_obs` + event-spatial features + stop-gradient `h_spatial`)
+    at the 34-tile spatial level *before* pooling, so the Teacher can evaluate
+    opponents' dora/melds/tenpai and whether our own waits are live in the wall.
+    Strictly preserves Gradient Isolation Wall #2 and exact 6x suit invariance.
+    """
+
+    channels: int = 128
+    num_blocks: int = 3
+    out_dim: int = 256
+    attn_heads: int = 4
     compute_dtype: str = "bfloat16"
 
     @nn.compact
@@ -295,6 +309,8 @@ class PrivObsEncoder(nn.Module):
         priv_opp_hands: jnp.ndarray,
         priv_opp_red: jnp.ndarray,
         priv_live_wall: jnp.ndarray,
+        public_spatial: Optional[jnp.ndarray] = None,
+        h_spatial_for_teacher: Optional[jnp.ndarray] = None,
     ) -> jnp.ndarray:
         bsz = priv_live_wall.shape[0]
         kw = compute_layer_kwargs(self.compute_dtype)
@@ -302,11 +318,29 @@ class PrivObsEncoder(nn.Module):
 
         opp_hands_flat = jnp.transpose(priv_opp_hands, (0, 2, 1, 3)).reshape((bsz, NUM_TILES, 12))
         opp_red_flat = jnp.transpose(priv_opp_red, (0, 2, 1, 3)).reshape((bsz, NUM_TILES, 3))
-        x = jnp.concatenate([opp_hands_flat, opp_red_flat, priv_live_wall], axis=-1).astype(cdtype)
+        parts = [
+            opp_hands_flat.astype(cdtype),
+            opp_red_flat.astype(cdtype),
+            priv_live_wall.astype(cdtype),
+        ]
+        if public_spatial is not None:
+            parts.append(public_spatial.astype(cdtype))
+        if h_spatial_for_teacher is not None:
+            parts.append(h_spatial_for_teacher.astype(cdtype))
+        x = jnp.concatenate(parts, axis=-1)
 
-        h = nn.gelu(nn.Dense(self.channels, name="priv_stem", **kw)(x))
-        h = h + nn.gelu(SuitEquivariantConvLayer(self.channels, self.compute_dtype, name="priv_conv1")(h))
-        h = h + nn.gelu(SuitEquivariantConvLayer(self.channels, self.compute_dtype, name="priv_conv2")(h))
+        h = nn.Dense(self.channels, name="priv_stem", **kw)(x)
+        n_blocks = max(int(self.num_blocks), 1)
+        for i in range(n_blocks):
+            use_attn = (i >= max(n_blocks - 2, 0)) if n_blocks >= 2 else True
+            h = SuitEquivariantResBlock(
+                channels=self.channels,
+                se_reduction=4,
+                use_attn=use_attn,
+                attn_heads=self.attn_heads,
+                compute_dtype=self.compute_dtype,
+                name=f"priv_block_{i}",
+            )(h)
 
         h_fp32 = nn.LayerNorm(dtype=jnp.float32)(h)
         pooled = jnp.concatenate([jnp.mean(h_fp32, axis=1), jnp.max(h_fp32, axis=1)], axis=-1)
@@ -332,8 +366,11 @@ class SovereignNextNet(nn.Module):
         kw = compute_layer_kwargs(cfg.compute_dtype)
         cdtype = resolve_compute_dtype(cfg.compute_dtype)
 
-        # 1. Spatial Stream
-        h_sp = nn.Dense(cfg.channels, name="spatial_stem", **kw)(spatial_obs.astype(cdtype))
+        # 1. Spatial Stream (public 104ch + 29ch suit-equivariant per-tile event aggregation)
+        sp_obs_f32 = spatial_obs.astype(jnp.float32)
+        ev_spatial = encode_event_spatial_features(event_tokens, event_mask)
+        sp_in_f32 = jnp.concatenate([sp_obs_f32, ev_spatial], axis=-1)
+        h_sp = nn.Dense(cfg.channels, name="spatial_stem", **kw)(sp_in_f32.astype(cdtype))
         for i in range(cfg.num_blocks):
             use_attn = (cfg.spatial_attn_every > 0) and (((i + 1) % cfg.spatial_attn_every) == 0)
             h_sp = SuitEquivariantResBlock(
@@ -464,14 +501,23 @@ class SovereignNextNet(nn.Module):
             "h_pub": h_pub,
         }
 
-        # 4D. Teacher Value Head (Gradient Isolation Wall #2: sg on h_pub!)
+        # 4D. Teacher Value Head (Gradient Isolation Wall #2: sg on h_pub & h_spatial!)
         if priv_opp_hands is not None and priv_opp_red is not None and priv_live_wall is not None:
+            h_sp_for_teacher = _scale_gradient(h_spatial, cfg.teacher_backbone_grad_scale)
             h_priv = PrivObsEncoder(
                 channels=cfg.priv_channels,
+                num_blocks=cfg.priv_blocks,
                 out_dim=cfg.priv_dim,
+                attn_heads=cfg.spatial_attn_heads,
                 compute_dtype=cfg.compute_dtype,
                 name="priv_encoder",
-            )(priv_opp_hands, priv_opp_red, priv_live_wall)
+            )(
+                priv_opp_hands,
+                priv_opp_red,
+                priv_live_wall,
+                public_spatial=sp_in_f32,
+                h_spatial_for_teacher=h_sp_for_teacher,
+            )
             h_pub_for_teacher = _scale_gradient(h_pub, cfg.teacher_backbone_grad_scale)
             tea_in = jnp.concatenate([h_pub_for_teacher, h_priv], axis=-1)
             tea_h = nn.gelu(
@@ -485,7 +531,11 @@ class SovereignNextNet(nn.Module):
             teacher_rank_logits = nn.Dense(4, name="teacher_val_out", dtype=jnp.float32, param_dtype=jnp.float32)(
                 tea_h
             )
+            teacher_tenpai_logits = nn.Dense(
+                3, name="teacher_tenpai_out", dtype=jnp.float32, param_dtype=jnp.float32
+            )(h_priv)
             out["teacher_rank_logits"] = teacher_rank_logits
+            out["teacher_tenpai_logits"] = teacher_tenpai_logits
 
         return out
 

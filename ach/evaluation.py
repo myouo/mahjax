@@ -17,13 +17,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.sharding import NamedSharding
 
 import mahjax
 from ach.action_space import (
+    CALL_ACTION_MASK,
     CALL_ACTION_MASK_NP,
     STEP_CALL,
     STEP_DISCARD,
     STEP_RIICHI,
+    classify_decision_step,
     classify_decision_step_np,
     is_call_action,
     is_discard_action,
@@ -31,7 +34,7 @@ from ach.action_space import (
 from ach.config import ModelConfig, PassGateConfig
 from ach.data import Phase0ShardLoader
 from ach.features import encode_public_obs
-from ach.losses import NEG_INF
+from ach.losses import NEG_INF, masked_log_softmax, masked_softmax
 from ach.model import SovereignNextNet
 from mahjax.common.action import Action
 from mahjong_rl.algo.sovereign_v6 import compute_binary_roc_auc
@@ -44,6 +47,29 @@ _MODEL_INPUT_KEYS = (
     "priv_opp_hands",
     "priv_opp_red",
     "priv_live_wall",
+)
+
+_VAL_STEP_KEYS = (
+    "spatial_obs",
+    "event_tokens",
+    "event_mask",
+    "priv_opp_hands",
+    "priv_opp_red",
+    "priv_live_wall",
+    "action_id",
+    "legal_mask",
+    "belief_counts",
+    "opp_hand_sizes",
+    "final_rank",
+    "round_num",
+)
+
+_VAL_LOADER_KEYS = (
+    *_VAL_STEP_KEYS,
+    "opp_tenpai",
+    "opp_riichi",
+    "opp_meld_counts",
+    "rem_wall",
 )
 
 
@@ -96,6 +122,99 @@ def build_val_forward_fn(model_cfg: ModelConfig) -> Callable:
     return _forward
 
 
+def build_val_step_fn(model_cfg: ModelConfig) -> Callable:
+    """Create a JIT-compiled on-device validation metrics step (SPMD-compatible, zero host logit bloat)."""
+    model = SovereignNextNet(cfg=model_cfg)
+
+    @jax.jit
+    def _val_step(p, batch, valid_row_mask):
+        out = model.apply(
+            p,
+            spatial_obs=batch["spatial_obs"],
+            event_tokens=batch["event_tokens"],
+            event_mask=batch["event_mask"],
+            priv_opp_hands=batch["priv_opp_hands"],
+            priv_opp_red=batch["priv_opp_red"],
+            priv_live_wall=batch["priv_live_wall"],
+        )
+        valid_row = valid_row_mask.astype(jnp.bool_)
+        legal = batch["legal_mask"].astype(jnp.bool_)
+        actions = batch["action_id"].astype(jnp.int32)
+        active = valid_row & (jnp.sum(legal.astype(jnp.int32), axis=-1) >= 2)
+
+        pol_logits = out["policy_logits"].astype(jnp.float32)
+        log_p = masked_log_softmax(pol_logits, legal)
+        probs = masked_softmax(pol_logits, legal)
+        row_idx = jnp.arange(actions.shape[0], dtype=jnp.int32)
+        nll_per_step = -log_p[row_idx, actions]
+        preds = jnp.argmax(jnp.where(legal, pol_logits, NEG_INF), axis=-1)
+
+        step_cat = classify_decision_step(legal)
+        disc_sel = active & (step_cat == STEP_DISCARD) & is_discard_action(actions)
+        call_sel = active & (step_cat == STEP_CALL)
+        y_call_true = is_call_action(actions)
+        y_call_pred = is_call_action(preds)
+        p_call_prob = jnp.sum(jnp.where(CALL_ACTION_MASK[None, :], probs, 0.0), axis=-1)
+
+        riichi_sel = active & (step_cat == STEP_RIICHI)
+        y_r_true = actions == Action.RIICHI
+        y_r_pred = preds == Action.RIICHI
+
+        bel_probs = out["belief_probs"].astype(jnp.float32)
+        bel_counts = batch["belief_counts"].astype(jnp.float32)
+        opp_hand_sizes = batch["opp_hand_sizes"].astype(jnp.float32)
+        n_t = jnp.sum(bel_counts, axis=-1)
+        q_t = bel_counts / jnp.maximum(n_t[..., None], 1.0)
+        ce_model_t = -jnp.sum(q_t * jnp.log(jnp.clip(bel_probs, 1e-7, 1.0)), axis=-1)
+        total_n = jnp.maximum(jnp.sum(n_t, axis=-1), 1.0)
+        bel_ce_row = jnp.sum(n_t * ce_model_t, axis=-1) / total_n
+
+        wall_unseen = jnp.maximum(total_n - jnp.sum(opp_hand_sizes, axis=-1), 0.0)
+        base_caps = jnp.concatenate([opp_hand_sizes, wall_unseen[:, None]], axis=-1)
+        base_probs = base_caps / jnp.maximum(jnp.sum(base_caps, axis=-1, keepdims=True), 1.0)
+        ce_base_t = -jnp.sum(q_t * jnp.log(jnp.clip(base_probs[:, None, :], 1e-7, 1.0)), axis=-1)
+        bel_base_row = jnp.sum(n_t * ce_base_t, axis=-1) / total_n
+
+        stu_lp = jax.nn.log_softmax(out["student_rank_logits"].astype(jnp.float32), axis=-1)
+        tea_lp = jax.nn.log_softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
+        final_rank = batch["final_rank"].astype(jnp.int32)
+        stu_ce_vec = -stu_lp[row_idx, final_rank]
+        tea_ce_vec = -tea_lp[row_idx, final_rank]
+
+        round_num = batch["round_num"].astype(jnp.int32)
+        east1_sel = active & (round_num == 0)
+        south4_sel = active & (round_num >= 7)
+
+        sums = {
+            "n_active": jnp.sum(active.astype(jnp.float32)),
+            "sum_policy_nll": jnp.sum(jnp.where(active, nll_per_step, 0.0)),
+            "sum_policy_top1": jnp.sum((active & (preds == actions)).astype(jnp.float32)),
+            "n_disc": jnp.sum(disc_sel.astype(jnp.float32)),
+            "sum_disc_top1": jnp.sum((disc_sel & (preds == actions)).astype(jnp.float32)),
+            "n_call": jnp.sum(call_sel.astype(jnp.float32)),
+            "sum_call_tp": jnp.sum((call_sel & y_call_true & y_call_pred).astype(jnp.float32)),
+            "sum_call_fp": jnp.sum((call_sel & (~y_call_true) & y_call_pred).astype(jnp.float32)),
+            "sum_call_fn": jnp.sum((call_sel & y_call_true & (~y_call_pred)).astype(jnp.float32)),
+            "sum_call_true": jnp.sum((call_sel & y_call_true).astype(jnp.float32)),
+            "sum_call_pred_prob": jnp.sum(jnp.where(call_sel, p_call_prob, 0.0)),
+            "n_riichi": jnp.sum(riichi_sel.astype(jnp.float32)),
+            "sum_riichi_acc": jnp.sum((riichi_sel & (y_r_true == y_r_pred)).astype(jnp.float32)),
+            "sum_riichi_true": jnp.sum((riichi_sel & y_r_true).astype(jnp.float32)),
+            "sum_riichi_pred_prob": jnp.sum(jnp.where(riichi_sel, probs[:, Action.RIICHI], 0.0)),
+            "sum_belief_ce": jnp.sum(jnp.where(active, bel_ce_row, 0.0)),
+            "sum_belief_baseline_ce": jnp.sum(jnp.where(active, bel_base_row, 0.0)),
+            "sum_stu_ce": jnp.sum(jnp.where(active, stu_ce_vec, 0.0)),
+            "sum_tea_ce": jnp.sum(jnp.where(active, tea_ce_vec, 0.0)),
+            "n_east1": jnp.sum(east1_sel.astype(jnp.float32)),
+            "sum_east1_ce": jnp.sum(jnp.where(east1_sel, stu_ce_vec, 0.0)),
+            "n_south4": jnp.sum(south4_sel.astype(jnp.float32)),
+            "sum_south4_ce": jnp.sum(jnp.where(south4_sel, stu_ce_vec, 0.0)),
+        }
+        return sums, pol_logits, out["tenpai_probs"].astype(jnp.float32)
+
+    return _val_step
+
+
 def find_optimal_temperature(
     logits: np.ndarray,
     actions: np.ndarray,
@@ -145,6 +264,176 @@ def find_optimal_temperature(
     return float(t_star), _nll(t_star)
 
 
+def _place_val_batch(
+    padded: Dict[str, np.ndarray],
+    data_sharding: Optional[NamedSharding],
+) -> Dict[str, jnp.ndarray]:
+    if data_sharding is not None:
+        return {k: jax.device_put(v, data_sharding) for k, v in padded.items()}
+    return {k: jnp.asarray(v) for k, v in padded.items()}
+
+
+def _evaluate_offline_val_on_device(
+    val_step_fn: Callable,
+    params: Any,
+    val_shards: Sequence[Path | str],
+    *,
+    batch_size: int,
+    prefetch: int,
+    data_sharding: Optional[NamedSharding],
+    n_val_samples: Optional[int],
+) -> Dict[str, float]:
+    loader = Phase0ShardLoader(
+        val_shards,
+        batch_size=batch_size,
+        shuffle=False,
+        suit_augment=False,
+        drop_last=False,
+        keys=_VAL_LOADER_KEYS,
+        prefetch=prefetch,
+        upcast_float32=False,
+    )
+
+    # Subsample policy logits for temperature calibration so host RAM stays <80 MB even on 2M+ val steps.
+    temp_stride = max(1, int(n_val_samples) // 200_000) if (n_val_samples and n_val_samples > 200_000) else 1
+    totals: Dict[str, float] = {}
+    sub_pol_logits: List[np.ndarray] = []
+    sub_actions: List[np.ndarray] = []
+    sub_legal: List[np.ndarray] = []
+    all_tenpai_probs: List[np.ndarray] = []
+    all_opp_tenpai: List[np.ndarray] = []
+    all_high_mask: List[np.ndarray] = []
+
+    for b_np in loader:
+        actual_bs = int(b_np["action_id"].shape[0])
+        step_in_np = {k: b_np[k] for k in _VAL_STEP_KEYS}
+        padded_in = _pad_batch_to_static(step_in_np, batch_size)
+        valid_row_np = np.zeros((batch_size,), dtype=np.bool_)
+        valid_row_np[:actual_bs] = True
+
+        b_jax = _place_val_batch(padded_in, data_sharding)
+        v_jax = jax.device_put(valid_row_np, data_sharding) if data_sharding is not None else jnp.asarray(valid_row_np)
+        sums_d, pol_d, tenpai_d = val_step_fn(params, b_jax, v_jax)
+        # Keep static slice shape across ragged shard tails so XLA never recompiles a slice op.
+        pol_sub_d = pol_d[::temp_stride] if temp_stride > 1 else pol_d
+        sums_np, pol_sub_np, tenpai_np = jax.device_get((sums_d, pol_sub_d, tenpai_d))
+
+        for k, v in sums_np.items():
+            totals[k] = totals.get(k, 0.0) + float(v)
+
+        legal_a = np.asarray(b_np["legal_mask"], dtype=bool)
+        active = legal_a.sum(axis=-1) >= 2
+        if np.any(active):
+            active_sub = active[::temp_stride]
+            if np.any(active_sub):
+                pol_valid_sub = pol_sub_np[: active_sub.shape[0]]
+                sub_pol_logits.append(np.asarray(pol_valid_sub[active_sub], dtype=np.float32))
+                sub_actions.append(np.asarray(b_np["action_id"][::temp_stride][active_sub], dtype=np.int32))
+                sub_legal.append(legal_a[::temp_stride][active_sub])
+
+            all_tenpai_probs.append(np.asarray(tenpai_np[:actual_bs][active], dtype=np.float32))
+            all_opp_tenpai.append(np.asarray(b_np["opp_tenpai"][active], dtype=np.float32))
+            high = (
+                (np.asarray(b_np["rem_wall"][active], dtype=np.int32)[:, None] <= 26)
+                | np.asarray(b_np["opp_riichi"][active], dtype=bool)
+                | (np.asarray(b_np["opp_meld_counts"][active], dtype=np.int32) >= 2)
+            )
+            all_high_mask.append(high)
+
+    n_active = totals.get("n_active", 0.0)
+    val_policy_nll = (totals["sum_policy_nll"] / n_active) if n_active > 0 else float("nan")
+    overall_top1 = (totals["sum_policy_top1"] / n_active) if n_active > 0 else float("nan")
+
+    n_disc = totals.get("n_disc", 0.0)
+    discard_top1 = (totals["sum_disc_top1"] / n_disc) if n_disc > 0 else float("nan")
+
+    n_call = totals.get("n_call", 0.0)
+    if n_call > 0:
+        tp = totals["sum_call_tp"]
+        fp = totals["sum_call_fp"]
+        fn = totals["sum_call_fn"]
+        call_f1 = (2.0 * tp / max(2.0 * tp + fp + fn, 1e-8)) if (2.0 * tp + fp + fn) > 0 else 1.0
+        call_rate_true = totals["sum_call_true"] / n_call
+        call_rate_pred = totals["sum_call_pred_prob"] / n_call
+        call_rate_bias = abs(call_rate_pred - call_rate_true)
+    else:
+        call_f1 = call_rate_true = call_rate_pred = call_rate_bias = float("nan")
+
+    n_riichi = totals.get("n_riichi", 0.0)
+    if n_riichi > 0:
+        riichi_acc = totals["sum_riichi_acc"] / n_riichi
+        riichi_rate_true = totals["sum_riichi_true"] / n_riichi
+        riichi_rate_pred = totals["sum_riichi_pred_prob"] / n_riichi
+        riichi_rate_bias = abs(riichi_rate_pred - riichi_rate_true)
+    else:
+        riichi_acc = riichi_rate_true = riichi_rate_pred = riichi_rate_bias = float("nan")
+
+    if sub_pol_logits:
+        t_star, val_policy_nll_cal = find_optimal_temperature(
+            np.concatenate(sub_pol_logits, axis=0),
+            np.concatenate(sub_actions, axis=0),
+            np.concatenate(sub_legal, axis=0),
+        )
+    else:
+        t_star, val_policy_nll_cal = 1.0, float("nan")
+
+    belief_ce = (totals["sum_belief_ce"] / n_active) if n_active > 0 else float("nan")
+    belief_baseline_ce = (totals["sum_belief_baseline_ce"] / n_active) if n_active > 0 else float("nan")
+    belief_ce_reduction = (
+        (belief_baseline_ce - belief_ce) / max(belief_baseline_ce, 1e-8)
+        if np.isfinite(belief_ce) and np.isfinite(belief_baseline_ce)
+        else float("nan")
+    )
+
+    if all_tenpai_probs:
+        tenpai_probs_a = np.concatenate(all_tenpai_probs, axis=0)
+        opp_tenpai_a = np.concatenate(all_opp_tenpai, axis=0)
+        high_mask = np.concatenate(all_high_mask, axis=0)
+        tenpai_auc_all = compute_binary_roc_auc(opp_tenpai_a.reshape(-1), tenpai_probs_a.reshape(-1))
+        tenpai_auc_high = (
+            compute_binary_roc_auc(opp_tenpai_a[high_mask], tenpai_probs_a[high_mask])
+            if np.any(high_mask)
+            else float("nan")
+        )
+    else:
+        tenpai_auc_all = tenpai_auc_high = float("nan")
+
+    student_rank_ce = (totals["sum_stu_ce"] / n_active) if n_active > 0 else float("nan")
+    teacher_rank_ce = (totals["sum_tea_ce"] / n_active) if n_active > 0 else float("nan")
+    teacher_advantage = student_rank_ce - teacher_rank_ce
+
+    n_east1 = totals.get("n_east1", 0.0)
+    n_south4 = totals.get("n_south4", 0.0)
+    student_east1_ce = (totals["sum_east1_ce"] / n_east1) if n_east1 > 0 else float("nan")
+    student_south4_ce = (totals["sum_south4_ce"] / n_south4) if n_south4 > 0 else float("nan")
+
+    return {
+        "val_policy_nll": float(val_policy_nll),
+        "val_policy_nll_cal": float(val_policy_nll_cal),
+        "val_policy_top1": float(overall_top1),
+        "val_discard_top1": float(discard_top1),
+        "val_call_f1": float(call_f1),
+        "val_call_rate_true": float(call_rate_true),
+        "val_call_rate_pred": float(call_rate_pred),
+        "val_call_rate_bias": float(call_rate_bias),
+        "val_riichi_acc": float(riichi_acc),
+        "val_riichi_rate_true": float(riichi_rate_true),
+        "val_riichi_rate_pred": float(riichi_rate_pred),
+        "val_riichi_rate_bias": float(riichi_rate_bias),
+        "val_optimal_temp": float(t_star),
+        "val_belief_ce": float(belief_ce),
+        "val_belief_baseline_ce": float(belief_baseline_ce),
+        "val_belief_ce_reduction": float(belief_ce_reduction),
+        "val_tenpai_auc_all": float(tenpai_auc_all),
+        "val_tenpai_auc_high": float(tenpai_auc_high),
+        "val_student_rank_ce": float(student_rank_ce),
+        "val_teacher_rank_ce": float(teacher_rank_ce),
+        "val_teacher_advantage": float(teacher_advantage),
+        "val_student_east1_ce": float(student_east1_ce),
+        "val_student_south4_ce": float(student_south4_ce),
+    }
+
+
 def evaluate_offline_val(
     model_cfg: ModelConfig,
     params: Any,
@@ -152,9 +441,28 @@ def evaluate_offline_val(
     batch_size: int = 512,
     prefetch: int = 0,
     forward_fn: Optional[Callable] = None,
+    val_step_fn: Optional[Callable] = None,
+    data_sharding: Optional[NamedSharding] = None,
+    n_val_samples: Optional[int] = None,
 ) -> Dict[str, float]:
-    """Evaluate Dimensions 1, 2, and 3 on held-out Validation shards using EMA weights."""
-    _forward = build_val_forward_fn(model_cfg) if forward_fn is None else forward_fn
+    """Evaluate Dimensions 1, 2, and 3 on held-out Validation shards using EMA weights.
+
+    When `forward_fn` is None, runs the fast on-device `val_step_fn` (with SPMD `data_sharding`
+    when provided) so all heavy softmax/belief/rank reductions execute on TPU rather than CPU.
+    """
+    if forward_fn is None:
+        _step = build_val_step_fn(model_cfg) if val_step_fn is None else val_step_fn
+        return _evaluate_offline_val_on_device(
+            _step,
+            params,
+            val_shards,
+            batch_size=batch_size,
+            prefetch=prefetch,
+            data_sharding=data_sharding,
+            n_val_samples=n_val_samples,
+        )
+
+    _forward = forward_fn
 
     loader = Phase0ShardLoader(
         val_shards,
@@ -162,7 +470,9 @@ def evaluate_offline_val(
         shuffle=False,
         suit_augment=False,
         drop_last=False,
+        keys=_VAL_LOADER_KEYS,
         prefetch=prefetch,
+        upcast_float32=False,
     )
 
     all_pol_logits: List[np.ndarray] = []
@@ -185,7 +495,7 @@ def evaluate_offline_val(
         actual_bs = int(b_np["action_id"].shape[0])
         model_in_np = {k: b_np[k] for k in _MODEL_INPUT_KEYS}
         padded_in = _pad_batch_to_static(model_in_np, batch_size)
-        b_jax = {k: jnp.asarray(v) for k, v in padded_in.items()}
+        b_jax = _place_val_batch(padded_in, data_sharding)
         out = jax.device_get(_forward(params, b_jax))
 
         all_pol_logits.append(np.asarray(out["policy_logits"][:actual_bs], dtype=np.float32))
@@ -393,7 +703,7 @@ def evaluate_closed_loop_selfplay(
     temperature: float = 1.0,
     greedy: bool = False,
     max_steps_per_game: int = 2400,
-    chunk_games: int = 16,
+    chunk_games: int = 64,
     seed: int = 0,
 ) -> Dict[str, float]:
     """Dimension 4: Closed-loop JAX 4x BC self-play over `num_walls x 4` full-hanchan games.

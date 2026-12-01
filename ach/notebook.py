@@ -208,6 +208,9 @@ def print_environment() -> Dict[str, Any]:
     """Print and return the accelerator/runtime snapshot used by the notebook."""
     import jax
 
+    from mahjong_rl.jax_runtime import enable_persistent_compilation_cache
+
+    cache_dir = enable_persistent_compilation_cache()
     devices = jax.devices()
     snapshot = {
         "jax": jax.__version__,
@@ -215,6 +218,7 @@ def print_environment() -> Dict[str, Any]:
         "platform": devices[0].platform if devices else "none",
         "device_count": len(devices),
         "device_kinds": [str(getattr(d, "device_kind", d.platform)) for d in devices],
+        "xla_cache_dir": cache_dir,
         "cwd": str(Path.cwd()),
     }
     print(json.dumps(snapshot, indent=2, ensure_ascii=False))

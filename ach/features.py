@@ -39,6 +39,7 @@ from mahjong_rl.features.obs_2d import (
 from mahjong_rl.features.obs_v6 import _compute_exact_genbutsu_with_same_turn
 
 SPATIAL_CHANNELS: int = 104
+EVENT_SPATIAL_CHANNELS: int = 29
 EVENT_SEQ_LEN: int = 120
 EVENT_TOKEN_FIELDS: int = 6
 NUM_EVENT_TYPES: int = 10
@@ -317,6 +318,90 @@ def encode_event_features(event_tokens: jnp.ndarray, max_turn_norm: float = 18.0
 
     return jnp.concatenate(
         [seat_oh, type_oh, rank_oh, honor_oh, is_aka, is_tsumo, turn_norm], axis=-1
+    )
+
+
+def encode_event_spatial_features(
+    event_tokens: jnp.ndarray,
+    event_mask: jnp.ndarray,
+    max_turn_norm: float = 18.0,
+) -> jnp.ndarray:
+    """Aggregate suit-equivariant per-tile temporal & tedashi features `[..., 34, 29]` from `event_tokens`.
+
+    `encode_event_features` strips suit identity so the Event Transformer stays suit-invariant,
+    which means `h_seq` / `h_pub` cannot route per-tile tedashi/tsumogiri, discard earliness,
+    riichi-declaration tiles, or the call-target tile back to the 34-tile spatial grid.
+    Computing these 29 channels directly from the stored `event_tokens` restores full
+    tile-reading signals to both the Belief and Policy heads with ZERO shard rebuild and
+    exact 6x suit equivariance:
+      - 0..3   (4): per-seat tedashi (hand-cut) count / 4
+      - 4..7   (4): per-seat tsumogiri (draw-cut) count / 4
+      - 8..11  (4): per-seat riichi-declaration discard indicator
+      - 12..15 (4): per-seat mean early-discard score in (0, 1] (0 if never discarded)
+      - 16..19 (4): per-seat mean tedashi turn_norm (0 if never tedashi'd)
+      - 20..23 (4): per-seat called-tile count (chi/pon/open_kan) / 4
+      - 24..27 (4): most recent valid event's (rel_seat, tile_id) one-hot (call target + actor)
+      - 28     (1): most recent valid event was a tedashi discard
+    """
+    rel_seat = event_tokens[..., 0].astype(jnp.int32)
+    evt_type = event_tokens[..., 1].astype(jnp.int32)
+    tile_id = event_tokens[..., 2].astype(jnp.int32)
+    is_tsumo = event_tokens[..., 4].astype(jnp.int32)
+    turn_idx = event_tokens[..., 5].astype(jnp.float32)
+
+    mask_bool = event_mask.astype(jnp.bool_)
+    valid = mask_bool & (tile_id >= 0) & (tile_id < NUM_TILES)
+    valid_f = valid.astype(jnp.float32)
+
+    is_disc = valid & ((evt_type == EVT_DISCARD) | (evt_type == EVT_RIICHI_DISCARD))
+    is_tedashi = is_disc & (is_tsumo == 0)
+    is_tsumogiri = is_disc & (is_tsumo == 1)
+    is_riichi_disc = valid & (evt_type == EVT_RIICHI_DISCARD)
+    is_call = valid & ((evt_type == EVT_CHI) | (evt_type == EVT_PON) | (evt_type == EVT_OPEN_KAN))
+
+    early_score = jnp.clip(1.0 - turn_idx / float(max_turn_norm), 0.05, 1.0)
+    late_score = jnp.clip((turn_idx + 1.0) / float(max_turn_norm), 0.0, 1.5)
+
+    seq_len = event_tokens.shape[-2]
+    pos = jnp.arange(seq_len, dtype=jnp.int32)
+    last_pos = jnp.max(jnp.where(mask_bool, pos, -1), axis=-1, keepdims=True)
+    is_last_evt = valid & (pos == last_pos)
+
+    seat_oh = jax.nn.one_hot(jnp.clip(rel_seat, 0, NUM_PLAYERS - 1), NUM_PLAYERS, dtype=jnp.float32)
+    flags = jnp.concatenate(
+        [
+            seat_oh * is_tedashi.astype(jnp.float32)[..., None],
+            seat_oh * is_tsumogiri.astype(jnp.float32)[..., None],
+            seat_oh * is_riichi_disc.astype(jnp.float32)[..., None],
+            seat_oh * (is_disc.astype(jnp.float32) * early_score)[..., None],
+            seat_oh * (is_tedashi.astype(jnp.float32) * late_score)[..., None],
+            seat_oh * is_call.astype(jnp.float32)[..., None],
+            seat_oh * is_last_evt.astype(jnp.float32)[..., None],
+            (is_last_evt & is_tedashi).astype(jnp.float32)[..., None],
+        ],
+        axis=-1,
+    )  # [..., L, 29]
+
+    tile_oh = (
+        jax.nn.one_hot(jnp.clip(tile_id, 0, NUM_TILES - 1), NUM_TILES, dtype=jnp.float32)
+        * valid_f[..., None]
+    )  # [..., L, 34]
+    agg = jnp.einsum("...lt,...lf->...tf", tile_oh, flags, preferred_element_type=jnp.float32)
+
+    tedashi_cnt = agg[..., 0:4]
+    tsumo_cnt = agg[..., 4:8]
+    disc_cnt = tedashi_cnt + tsumo_cnt
+    return jnp.concatenate(
+        [
+            jnp.clip(tedashi_cnt / 4.0, 0.0, 1.0),
+            jnp.clip(tsumo_cnt / 4.0, 0.0, 1.0),
+            jnp.clip(agg[..., 8:12], 0.0, 1.0),
+            agg[..., 12:16] / jnp.maximum(disc_cnt, 1.0),
+            agg[..., 16:20] / jnp.maximum(tedashi_cnt, 1.0),
+            jnp.clip(agg[..., 20:24] / 4.0, 0.0, 1.0),
+            jnp.clip(agg[..., 24:29], 0.0, 1.0),
+        ],
+        axis=-1,
     )
 
 

@@ -21,6 +21,7 @@ Architecture: Pipelined Multi-GPU Hybrid Engine
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import queue
 import threading
@@ -279,6 +280,14 @@ def _reconstruct_deck_and_actions(
     empty_slots = np.flatnonzero(deck == -1)
     if empty_slots.size != leftover.size:
         return None
+    if leftover.size > 1:
+        # Deterministically shuffle unseen tiles so dead wall (0..13) and undrawn
+        # live wall (14..live_ix) are not systematically biased toward low/high tile IDs.
+        digest = hashlib.blake2b(
+            deck.tobytes() + np.asarray([round_num, honba, dealer], dtype=np.int32).tobytes(),
+            digest_size=8,
+        ).digest()
+        np.random.default_rng(int.from_bytes(digest, "little")).shuffle(leftover)
     deck[empty_slots] = leftover
 
     i = 0

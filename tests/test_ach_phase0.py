@@ -13,6 +13,7 @@ import pytest
 import mahjax
 from ach import (
     EVENT_SEQ_LEN,
+    EVENT_SPATIAL_CHANNELS,
     SPATIAL_CHANNELS,
     ConservedBeliefSamplerInterface,
     DualCriticBaseInterface,
@@ -27,11 +28,13 @@ from ach import (
     assert_disjoint_game_ids,
     build_phase0_shards_from_rollout,
     build_val_forward_fn,
+    build_val_step_fn,
     check_pass_gates,
     compute_split_action_kl,
     count_parameters,
     distill_lambda_schedule,
     encode_event_features,
+    encode_event_spatial_features,
     encode_full_phase0_step,
     encode_priv_and_belief_targets,
     encode_public_obs,
@@ -617,3 +620,71 @@ def test_training_resume_matches_uninterrupted_run(tmp_path: Path):
             verbose=False,
             resume=True,
         )
+
+
+def test_event_spatial_features_equivariance_and_on_device_val_parity(tmp_path: Path):
+    env = mahjax.make("red_4p", round_mode="half", observe_type="dict", round_end="auto")
+    state = env.init(jax.random.PRNGKey(31))
+    rng = jax.random.PRNGKey(32)
+    for _ in range(25):
+        rng, k_act, k_step = jax.random.split(rng, 3)
+        state = env.step(state, mahjax.rule_based_player(state, k_act), k_step)
+    enc = encode_full_phase0_step(state)
+    batch_np = {k: np.asarray(v)[None, ...] for k, v in enc.items()}
+
+    ev_sp_base = np.asarray(
+        encode_event_spatial_features(
+            jnp.asarray(batch_np["event_tokens"]),
+            jnp.asarray(batch_np["event_mask"]),
+        )
+    )
+    assert ev_sp_base.shape == (1, 34, EVENT_SPATIAL_CHANNELS)
+    # At least one discard has happened, so tedashi/tsumogiri and last-event planes must be active.
+    assert float(np.sum(ev_sp_base[..., :8])) > 0.0
+    assert float(np.sum(ev_sp_base[..., 24:28])) == pytest.approx(1.0)
+
+    for perm_idx in range(1, 6):
+        pb = permute_phase0_batch_np(batch_np, perm_idx)
+        ev_sp_perm = np.asarray(
+            encode_event_spatial_features(
+                jnp.asarray(pb["event_tokens"]),
+                jnp.asarray(pb["event_mask"]),
+            )
+        )
+        tile_map = np.asarray(PERM_TABLE_6[perm_idx])
+        np.testing.assert_allclose(ev_sp_perm[0][tile_map], ev_sp_base[0], atol=1e-6, rtol=0.0)
+
+    # On-device val_step_fn must match legacy host-NumPy forward_fn path.
+    va_shards = build_phase0_shards_from_rollout(
+        tmp_path / "val_parity",
+        num_games=2,
+        round_mode="single",
+        max_steps_per_game=80,
+        seed=40,
+        game_id_offset=2000,
+        skip_unfinished=False,
+    )
+    cfg = Phase0Config.tiny().model
+    params = init_sovereign_next_params(jax.random.PRNGKey(41), cfg=cfg)
+    m_legacy = evaluate_offline_val(
+        cfg,
+        params,
+        va_shards,
+        batch_size=13,
+        prefetch=0,
+        forward_fn=build_val_forward_fn(cfg),
+    )
+    m_device = evaluate_offline_val(
+        cfg,
+        params,
+        va_shards,
+        batch_size=13,
+        prefetch=2,
+        val_step_fn=build_val_step_fn(cfg),
+    )
+    for k, v_ref in m_legacy.items():
+        v_got = m_device[k]
+        if np.isnan(v_ref):
+            assert np.isnan(v_got), f"metric {k}: expected nan, got {v_got}"
+        else:
+            assert v_got == pytest.approx(v_ref, rel=1e-4, abs=1e-4), f"metric {k}: {v_got} != {v_ref}"

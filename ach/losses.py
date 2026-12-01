@@ -209,14 +209,24 @@ def compute_phase0_loss(
         lambda_d=lam_d,
     )
 
+    l_tea_aux = jnp.float32(0.0)
+    if "teacher_tenpai_logits" in outputs and float(cfg.teacher_tenpai_bce_weight) > 0.0:
+        l_tea_aux = jnp.mean(
+            optax.sigmoid_binary_cross_entropy(
+                outputs["teacher_tenpai_logits"].astype(jnp.float32),
+                batch["opp_tenpai"].astype(jnp.float32),
+            )
+        )
+
     total = (
         jnp.float32(cfg.policy_loss_weight) * l_pol
         + jnp.float32(cfg.belief_loss_weight) * l_bel
         + jnp.float32(cfg.student_value_loss_weight) * l_stu
-        + jnp.float32(cfg.teacher_value_loss_weight) * l_tea
+        + jnp.float32(cfg.teacher_value_loss_weight)
+        * (l_tea + jnp.float32(cfg.teacher_tenpai_bce_weight) * l_tea_aux)
     )
 
-    metrics: Dict[str, jnp.ndarray] = {"loss_total": total}
+    metrics: Dict[str, jnp.ndarray] = {"loss_total": total, "teacher_tenpai_bce": l_tea_aux}
     metrics.update(m_pol)
     metrics.update(m_bel)
     metrics.update(m_val)

@@ -40,10 +40,11 @@ class ModelConfig:
     policy_tile_hidden_dim: int = 192  # per-tile discard/red/kan head width
     belief_hidden_dim: int = 192
     value_hidden_dim: int = 256
-    priv_channels: int = 64  # Teacher private encoder width
-    priv_dim: int = 192
+    priv_channels: int = 128  # Teacher private encoder width (spatial-aligned with public obs)
+    priv_blocks: int = 3  # Suit-equivariant ResBlocks inside Teacher PrivObsEncoder
+    priv_dim: int = 256
     num_actions: int = Action.NUM_ACTION
-    # Gradient isolation wall #2: 0.0 = strict stop_gradient(h_pub) for Teacher Value Head
+    # Gradient isolation wall #2: 0.0 = strict stop_gradient(h_pub / h_spatial) for Teacher Value Head
     teacher_backbone_grad_scale: float = 0.0
     # Compute precision: "bfloat16" on TPU, "float32" on CPU/debug. Params & heads always fp32.
     compute_dtype: Literal["float32", "bfloat16"] = "bfloat16"
@@ -60,6 +61,8 @@ class LossConfig:
     w_riichi: float = 1.25
     # Belief loss
     tenpai_bce_weight: float = 0.3
+    # Auxiliary dense tenpai supervision for Teacher PrivObsEncoder (does not touch backbone)
+    teacher_tenpai_bce_weight: float = 0.2
     # Dual Critic delayed distillation: lambda_d = 0 -> max_distill over [start_frac, end_frac]
     distill_start_frac: float = 0.20
     distill_end_frac: float = 0.35
@@ -88,8 +91,8 @@ class TrainConfig:
     eval_every_epochs: float = 0.25
     early_stop_patience: int = 3  # Stop after 2~3 non-improving val Policy NLL evals
     early_stop_min_delta: float = 1e-4
-    suit_augment: bool = True  # 6x exact suit permutation
-    prefetch: int = 2
+    suit_augment: bool = True  # 6x exact suit permutation (executed on TPU inside train_step)
+    prefetch: int = 8
     seed: int = 42
 
 
@@ -179,6 +182,7 @@ class Phase0Config:
                 belief_hidden_dim=48,
                 value_hidden_dim=48,
                 priv_channels=24,
+                priv_blocks=1,
                 priv_dim=48,
                 compute_dtype="float32",
             ),

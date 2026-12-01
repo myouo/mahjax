@@ -16,6 +16,7 @@ import json
 import math
 import os
 import pickle
+import time
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -30,11 +31,10 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from ach.config import Phase0Config, TrainConfig
 from ach.data import (
     Phase0ShardLoader,
-    assert_disjoint_game_ids,
-    count_shard_samples,
+    inspect_train_val_shards,
 )
 from ach.evaluation import (
-    build_val_forward_fn,
+    build_val_step_fn,
     check_pass_gates,
     evaluate_closed_loop_selfplay,
     evaluate_duplicate_vs_v6,
@@ -43,6 +43,7 @@ from ach.evaluation import (
 from ach.interfaces import Phase0Bundle
 from ach.losses import compute_phase0_loss
 from ach.model import SovereignNextNet, init_sovereign_next_params
+from ach.symmetry import permute_phase0_batch_jax
 from mahjong_rl.models.precision import assert_fp32_params
 
 
@@ -110,7 +111,7 @@ def _place_batch(
     return {k: jnp.asarray(batch_np[k]) for k in keys}
 
 
-_CHECKPOINT_VERSION = 1
+_CHECKPOINT_VERSION = 2
 _CHECKPOINT_NAME = "train_checkpoint.pkl"
 
 
@@ -279,12 +280,25 @@ def _restore_train_progress(
     )
 
 
+@jax.jit
+def _accum_metrics(acc: Dict[str, jnp.ndarray], cur: Dict[str, jnp.ndarray]) -> Dict[str, jnp.ndarray]:
+    return jax.tree_util.tree_map(jnp.add, acc, cur)
+
+
 def _log_eval_progress(
     step: int,
     total_steps: int,
     rec: Dict[str, float],
     val_m: Dict[str, float],
+    *,
+    steps_per_sec: Optional[float] = None,
+    eval_sec: Optional[float] = None,
 ) -> None:
+    perf = ""
+    if steps_per_sec is not None and np.isfinite(steps_per_sec):
+        perf += f" steps/s={steps_per_sec:.1f}"
+    if eval_sec is not None and np.isfinite(eval_sec):
+        perf += f" eval_s={eval_sec:.1f}"
     print(
         f"[Phase0 step={step}/{total_steps}] "
         f"train_loss={rec['train_loss_total']:.4f} "
@@ -292,7 +306,8 @@ def _log_eval_progress(
         f"val_disc_top1={val_m['val_discard_top1']:.3f} "
         f"val_bel_red={val_m['val_belief_ce_reduction']:.3f} "
         f"val_stu_ce={val_m['val_student_rank_ce']:.3f} "
-        f"val_tea_ce={val_m['val_teacher_rank_ce']:.3f}",
+        f"val_tea_ce={val_m['val_teacher_rank_ce']:.3f}"
+        f"{perf}",
         flush=True,
     )
 
@@ -304,11 +319,17 @@ def _finalize_phase0_bundle(
     best_val_nll: float,
     best_step: int,
     val_shards: Sequence[Path | str],
-    val_forward_fn: Any,
+    val_step_fn: Any,
+    replicated: Optional[NamedSharding],
+    data_sharding: Optional[NamedSharding],
+    n_val_samples: int,
     run_selfplay_gate: bool,
     out_dir: Optional[Path | str],
 ) -> Phase0Bundle:
-    best_ema_jax = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), best_ema_params)
+    best_ema_jax = _device_put_tree(
+        jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), best_ema_params),
+        replicated,
+    )
     if not best_val_metrics:
         best_val_metrics = evaluate_offline_val(
             cfg.model,
@@ -316,7 +337,9 @@ def _finalize_phase0_bundle(
             val_shards,
             batch_size=int(cfg.train.batch_size),
             prefetch=cfg.train.prefetch,
-            forward_fn=val_forward_fn,
+            val_step_fn=val_step_fn,
+            data_sharding=data_sharding,
+            n_val_samples=n_val_samples,
         )
         best_val_nll = float(best_val_metrics["val_policy_nll"])
 
@@ -376,16 +399,18 @@ def _run_training_loop(
     *,
     cfg: Phase0Config,
     train_step: Any,
-    val_forward_fn: Any,
+    val_step_fn: Any,
     train_shards: Sequence[Path | str],
     val_shards: Sequence[Path | str],
     train_keys: Sequence[str],
     bs: int,
+    replicated: Optional[NamedSharding],
     data_sharding: Optional[NamedSharding],
     total_steps: int,
     run_until: int,
     eval_interval: int,
     n_train_samples: int,
+    n_val_samples: int,
     out_dir: Optional[Path | str],
     verbose: bool,
     params: Any,
@@ -403,17 +428,24 @@ def _run_training_loop(
     history: List[Dict[str, float]],
 ) -> Tuple[Any, Any, Any, int, float, int, Any, Dict[str, float], int, bool, List[Dict[str, float]]]:
     stopped_early = False
+    train_m_sum: Optional[Dict[str, jnp.ndarray]] = None
+    train_m_count = 0
+    interval_t0 = time.perf_counter()
+
     while step < run_until and not stopped_early:
         epoch_idx += 1
         loader = Phase0ShardLoader(
             train_shards,
             batch_size=bs,
             shuffle=True,
-            suit_augment=cfg.train.suit_augment,
+            # Suit augmentation runs on TPU inside `train_step` (zero CPU copy overhead).
+            suit_augment=False,
             drop_last=True,
             keys=train_keys,
             seed=int(cfg.train.seed) + epoch_idx,
             prefetch=cfg.train.prefetch,
+            # Transfer compact float16/uint8 directly to TPU; cast inside JIT.
+            upcast_float32=False,
         )
         skip_this_epoch = resume_skip if (resume_epoch is not None and epoch_idx == resume_epoch) else 0
         resume_epoch = None
@@ -432,31 +464,63 @@ def _run_training_loop(
                 continue
             b_jax = _place_batch(b_np, train_keys, data_sharding)
 
-            progress = jnp.float32(step / max(total_steps - 1, 1))
-            params, ema_params, opt_state, train_m = train_step(params, ema_params, opt_state, b_jax, progress)
+            prog_val = np.float32(step / max(total_steps - 1, 1))
+            step_val = np.int32(step)
+            if replicated is not None:
+                progress = jax.device_put(prog_val, replicated)
+                step_arr = jax.device_put(step_val, replicated)
+            else:
+                progress = jnp.asarray(prog_val)
+                step_arr = jnp.asarray(step_val)
+            params, ema_params, opt_state, train_m = train_step(
+                params, ema_params, opt_state, b_jax, progress, step_arr
+            )
+            train_m_sum = train_m if train_m_sum is None else _accum_metrics(train_m_sum, train_m)
+            train_m_count += 1
             step += 1
 
             should_eval = (step % eval_interval == 0) or (step == total_steps)
             if not should_eval:
                 continue
+
+            train_m_host = jax.device_get(train_m_sum)
+            train_elapsed = max(time.perf_counter() - interval_t0, 1e-6)
+            steps_per_sec = train_m_count / train_elapsed
+            denom = float(max(train_m_count, 1))
+
+            eval_t0 = time.perf_counter()
             val_m = evaluate_offline_val(
                 cfg.model,
                 ema_params,
                 val_shards,
                 batch_size=bs,
                 prefetch=cfg.train.prefetch,
-                forward_fn=val_forward_fn,
+                val_step_fn=val_step_fn,
+                data_sharding=data_sharding,
+                n_val_samples=n_val_samples,
             )
+            eval_sec = time.perf_counter() - eval_t0
+
             val_nll = float(val_m["val_policy_nll"])
-            rec: Dict[str, float] = {"step": float(step)}
-            for k, v in jax.device_get(train_m).items():
-                rec[f"train_{k}"] = float(v)
+            rec: Dict[str, float] = {"step": float(step), "steps_per_sec": float(steps_per_sec), "eval_sec": float(eval_sec)}
+            for k, v in train_m_host.items():
+                rec[f"train_{k}"] = float(v) / denom
             rec.update(val_m)
             history.append(rec)
             _maybe_save_train_history(out_dir, history)
 
+            train_m_sum = None
+            train_m_count = 0
+
             if verbose:
-                _log_eval_progress(step, total_steps, rec, val_m)
+                _log_eval_progress(
+                    step,
+                    total_steps,
+                    rec,
+                    val_m,
+                    steps_per_sec=steps_per_sec,
+                    eval_sec=eval_sec,
+                )
 
             if val_nll < best_val_nll - float(cfg.train.early_stop_min_delta):
                 best_val_nll = val_nll
@@ -488,6 +552,8 @@ def _run_training_loop(
                 no_improve_count=no_improve_count,
                 history=history,
             )
+
+            interval_t0 = time.perf_counter()
 
             if no_improve_count >= int(cfg.train.early_stop_patience):
                 stopped_early = True
@@ -561,12 +627,14 @@ def train_phase0(
     list, sample count, and total step budget must match byte-for-byte; otherwise
     the resume is rejected rather than silently mixing runs.
     """
-    if verify_disjoint_games:
-        assert_disjoint_game_ids(train_shards, val_shards)
     if resume and out_dir is None:
         raise ValueError("resume=True requires an out_dir containing train_checkpoint.pkl")
 
-    n_train_samples = count_shard_samples(train_shards)
+    n_train_samples, n_val_samples = inspect_train_val_shards(
+        train_shards,
+        val_shards,
+        verify_disjoint_games=verify_disjoint_games,
+    )
     bs = int(cfg.train.batch_size)
     steps_per_epoch = max(1, n_train_samples // bs)
     total_steps = max(2, int(math.ceil(steps_per_epoch * float(cfg.train.max_epochs))))
@@ -624,8 +692,17 @@ def train_phase0(
         _device_put_tree(opt_state, replicated),
     )
 
+    aug_base_key = jax.random.PRNGKey(int(cfg.train.seed) ^ 0x5A17A06)
+    use_suit_aug = bool(cfg.train.suit_augment)
+
     @partial(jax.jit, donate_argnums=(0, 1, 2))
-    def train_step(p, ema_p, o_state, batch, progress):
+    def train_step(p, ema_p, o_state, batch, progress, step_idx):
+        if use_suit_aug:
+            perm_idx = jax.random.randint(
+                jax.random.fold_in(aug_base_key, step_idx), (), 0, 6, dtype=jnp.int32
+            )
+            batch = permute_phase0_batch_jax(batch, perm_idx)
+
         def loss_fn(cur_params):
             out = model.apply(
                 cur_params,
@@ -645,8 +722,8 @@ def train_phase0(
         metrics["grad_norm"] = optax.tree.norm(grads)
         return new_p, new_ema, new_opt_state, metrics
 
-    # Compile validation forward pass ONCE and reuse across all periodic evals
-    val_forward_fn = build_val_forward_fn(cfg.model)
+    # Compile on-device validation step ONCE and reuse across all periodic evals
+    val_step_fn = build_val_step_fn(cfg.model)
 
     train_keys = (
         "spatial_obs",
@@ -701,16 +778,18 @@ def train_phase0(
     ) = _run_training_loop(
         cfg=cfg,
         train_step=train_step,
-        val_forward_fn=val_forward_fn,
+        val_step_fn=val_step_fn,
         train_shards=train_shards,
         val_shards=val_shards,
         train_keys=train_keys,
         bs=bs,
+        replicated=replicated,
         data_sharding=data_sharding,
         total_steps=total_steps,
         run_until=run_until,
         eval_interval=eval_interval,
         n_train_samples=n_train_samples,
+        n_val_samples=n_val_samples,
         out_dir=out_dir,
         verbose=verbose,
         params=params,
@@ -735,7 +814,10 @@ def train_phase0(
         best_val_nll=best_val_nll,
         best_step=best_step,
         val_shards=val_shards,
-        val_forward_fn=val_forward_fn,
+        val_step_fn=val_step_fn,
+        replicated=replicated,
+        data_sharding=data_sharding,
+        n_val_samples=n_val_samples,
         run_selfplay_gate=run_selfplay_gate,
         out_dir=out_dir,
     )

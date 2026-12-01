@@ -15,9 +15,11 @@ Implements all Phase 0 data engineering invariants:
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import zipfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 
@@ -123,23 +125,90 @@ def split_game_ids_chronological(
     return train_ids, val_ids
 
 
+def _shard_scan_workers(n_shards: int) -> int:
+    return max(1, min(8, os.cpu_count() or 4, int(n_shards)))
+
+
+def _read_shard_game_ids(path: Path | str) -> set[int]:
+    arr = load_shard(path, keys=("game_id",))
+    if "game_id" not in arr:
+        return set()
+    return {int(x) for x in np.unique(arr["game_id"])}
+
+
+def _read_shard_count_and_gids(path: Path | str, need_gids: bool) -> Tuple[int, set[int]]:
+    keys = ("action_id", "game_id") if need_gids else ("action_id",)
+    arr = load_shard(path, keys=keys)
+    n = int(arr["action_id"].shape[0])
+    gids = {int(x) for x in np.unique(arr["game_id"])} if (need_gids and "game_id" in arr) else set()
+    return n, gids
+
+
 def assert_disjoint_game_ids(train_shards: Sequence[Path | str], val_shards: Sequence[Path | str]) -> None:
-    """Audit that train and validation shards share ZERO `game_id`s."""
+    """Audit that train and validation shards share ZERO `game_id`s (parallel across shards)."""
     train_gids: set[int] = set()
     val_gids: set[int] = set()
-    for p in train_shards:
-        arr = load_shard(p, keys=("game_id",))
-        if "game_id" in arr:
-            train_gids.update(int(x) for x in np.unique(arr["game_id"]))
-    for p in val_shards:
-        arr = load_shard(p, keys=("game_id",))
-        if "game_id" in arr:
-            val_gids.update(int(x) for x in np.unique(arr["game_id"]))
+    all_paths = list(train_shards) + list(val_shards)
+    if len(all_paths) <= 2:
+        for p in train_shards:
+            train_gids.update(_read_shard_game_ids(p))
+        for p in val_shards:
+            val_gids.update(_read_shard_game_ids(p))
+    else:
+        with ThreadPoolExecutor(max_workers=_shard_scan_workers(len(all_paths))) as ex:
+            tr_futs = [ex.submit(_read_shard_game_ids, p) for p in train_shards]
+            va_futs = [ex.submit(_read_shard_game_ids, p) for p in val_shards]
+            for f in tr_futs:
+                train_gids.update(f.result())
+            for f in va_futs:
+                val_gids.update(f.result())
     overlap = train_gids.intersection(val_gids)
     if overlap:
         raise AssertionError(
             f"Data leakage detected: {len(overlap)} game_id(s) appear in both Train and Val shards!"
         )
+
+
+def inspect_train_val_shards(
+    train_shards: Sequence[Path | str],
+    val_shards: Sequence[Path | str],
+    *,
+    verify_disjoint_games: bool = True,
+) -> Tuple[int, int]:
+    """Single parallel pass returning `(n_train_samples, n_val_samples)` and auditing game_id disjointness."""
+    total_shards = len(train_shards) + len(val_shards)
+    train_gids: set[int] = set()
+    val_gids: set[int] = set()
+    n_train = 0
+    n_val = 0
+    if total_shards <= 2:
+        for p in train_shards:
+            n, gids = _read_shard_count_and_gids(p, verify_disjoint_games)
+            n_train += n
+            train_gids.update(gids)
+        for p in val_shards:
+            n, gids = _read_shard_count_and_gids(p, verify_disjoint_games)
+            n_val += n
+            val_gids.update(gids)
+    else:
+        with ThreadPoolExecutor(max_workers=_shard_scan_workers(total_shards)) as ex:
+            tr_futs = [ex.submit(_read_shard_count_and_gids, p, verify_disjoint_games) for p in train_shards]
+            va_futs = [ex.submit(_read_shard_count_and_gids, p, verify_disjoint_games) for p in val_shards]
+            for f in tr_futs:
+                n, gids = f.result()
+                n_train += n
+                train_gids.update(gids)
+            for f in va_futs:
+                n, gids = f.result()
+                n_val += n
+                val_gids.update(gids)
+    if verify_disjoint_games:
+        overlap = train_gids.intersection(val_gids)
+        if overlap:
+            raise AssertionError(
+                f"Data leakage detected: {len(overlap)} game_id(s) appear in both Train and Val shards!"
+            )
+    return n_train, n_val
 
 
 def compute_final_ranks_np(scores: np.ndarray, init_wind: np.ndarray) -> np.ndarray:
@@ -515,16 +584,16 @@ def build_phase0_shards_from_rollout(
 
 
 def count_shard_samples(shard_paths: Sequence[Path | str]) -> int:
-    """Count total samples across a sequence of `.npz` or `.memmap` shards."""
-    total = 0
-    for p in shard_paths:
-        arr = load_shard(p, keys=("action_id",))
-        total += int(arr["action_id"].shape[0])
-    return total
+    """Count total samples across a sequence of `.npz` or `.memmap` shards (parallel across shards)."""
+    if len(shard_paths) <= 2:
+        return sum(_read_shard_count_and_gids(p, False)[0] for p in shard_paths)
+    with ThreadPoolExecutor(max_workers=_shard_scan_workers(len(shard_paths))) as ex:
+        futs = [ex.submit(_read_shard_count_and_gids, p, False) for p in shard_paths]
+        return sum(f.result()[0] for f in futs)
 
 
 class Phase0ShardLoader:
-    """Streaming Phase 0 shard loader with async host prefetch & 6x suit-symmetry augmentation."""
+    """Streaming Phase 0 shard loader with async shard decompression, host prefetch & optional 6x augmentation."""
 
     def __init__(
         self,
@@ -535,7 +604,9 @@ class Phase0ShardLoader:
         drop_last: bool = True,
         keys: Optional[Sequence[str]] = None,
         seed: int = 0,
-        prefetch: int = 2,
+        prefetch: int = 8,
+        upcast_float32: bool = True,
+        shard_prefetch: int = 2,
     ) -> None:
         self.shard_paths: List[Path] = [Path(p) for p in shard_paths]
         if not self.shard_paths:
@@ -546,35 +617,65 @@ class Phase0ShardLoader:
         self.drop_last = bool(drop_last)
         self.keys: Optional[Tuple[str, ...]] = tuple(keys) if keys is not None else None
         self.prefetch = max(0, int(prefetch))
+        self.upcast_float32 = bool(upcast_float32)
+        self.shard_prefetch = max(0, int(shard_prefetch))
         self._rng = np.random.default_rng(int(seed))
+
+    def _yield_shard_batches(self, arrays: Dict[str, np.ndarray]) -> Iterator[Dict[str, np.ndarray]]:
+        first_key = "action_id" if "action_id" in arrays else next(iter(arrays))
+        n = int(arrays[first_key].shape[0])
+        idxs = np.arange(n)
+        if self.shuffle:
+            self._rng.shuffle(idxs)
+
+        for start in range(0, n, self.batch_size):
+            batch_idx = idxs[start : start + self.batch_size]
+            if batch_idx.size == 0:
+                continue
+            if self.drop_last and batch_idx.size < self.batch_size:
+                continue
+            # Fancy indexing already allocates a fresh contiguous ndarray; avoid redundant double-copy.
+            batch = {k: v[batch_idx] for k, v in arrays.items()}
+            if self.upcast_float32:
+                for fk in _UPCAST_FLOAT32_KEYS:
+                    if fk in batch and batch[fk].dtype != np.float32:
+                        batch[fk] = batch[fk].astype(np.float32)
+            if self.suit_augment:
+                perm_idx = int(self._rng.integers(0, 6))
+                batch = permute_phase0_batch_np(batch, perm_idx=perm_idx)
+            yield batch
 
     def _iter_sync(self) -> Iterator[Dict[str, np.ndarray]]:
         order = np.arange(len(self.shard_paths))
         if self.shuffle:
             self._rng.shuffle(order)
 
-        for shard_i in order:
-            arrays = load_shard(self.shard_paths[int(shard_i)], keys=self.keys)
-            first_key = "action_id" if "action_id" in arrays else next(iter(arrays))
-            n = int(arrays[first_key].shape[0])
-            idxs = np.arange(n)
-            if self.shuffle:
-                self._rng.shuffle(idxs)
+        n_prefetch = min(self.shard_prefetch, len(order) - 1) if self.prefetch > 0 else 0
+        if n_prefetch <= 0:
+            for shard_i in order:
+                arrays = load_shard(self.shard_paths[int(shard_i)], keys=self.keys)
+                yield from self._yield_shard_batches(arrays)
+            return
 
-            for start in range(0, n, self.batch_size):
-                batch_idx = idxs[start : start + self.batch_size]
-                if batch_idx.size == 0:
-                    continue
-                if self.drop_last and batch_idx.size < self.batch_size:
-                    continue
-                batch = {k: np.array(v[batch_idx], copy=True) for k, v in arrays.items()}
-                for fk in _UPCAST_FLOAT32_KEYS:
-                    if fk in batch and batch[fk].dtype != np.float32:
-                        batch[fk] = batch[fk].astype(np.float32)
-                if self.suit_augment:
-                    perm_idx = int(self._rng.integers(0, 6))
-                    batch = permute_phase0_batch_np(batch, perm_idx=perm_idx)
-                yield batch
+        # Overlap compressed `.npz` decompression of upcoming shards with slicing/TPU compute.
+        ex = ThreadPoolExecutor(max_workers=n_prefetch)
+        inflight: "queue.SimpleQueue[Future[Dict[str, np.ndarray]]]" = queue.SimpleQueue()
+        next_submit = 0
+        try:
+            while next_submit < min(len(order), n_prefetch + 1):
+                path = self.shard_paths[int(order[next_submit])]
+                inflight.put(ex.submit(load_shard, path, self.keys))
+                next_submit += 1
+
+            for _ in range(len(order)):
+                arrays = inflight.get().result()
+                if next_submit < len(order):
+                    path = self.shard_paths[int(order[next_submit])]
+                    inflight.put(ex.submit(load_shard, path, self.keys))
+                    next_submit += 1
+                yield from self._yield_shard_batches(arrays)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     def __iter__(self) -> Iterator[Dict[str, np.ndarray]]:
         if self.prefetch <= 0:

@@ -68,6 +68,7 @@ class Phase1RunConfig:
     enforce_tpu_speed_gates: bool = True
     resume: bool = True
     fail_on_gate: bool = True
+    reuse_inputs_from: Optional[Path] = None  # Copy verified MacroPhi/source caches into a new target-protocol run.
     seed: int = 42
     # Hugging Face Hub repos
     phase0_hf_repo: Optional[str] = "myouo/sovereign-mahjong-ach-phase0-run3"
@@ -103,6 +104,9 @@ class Phase1RunConfig:
             if not path.is_absolute():
                 path = repo / path
             object.__setattr__(self, name, path)
+        if self.reuse_inputs_from is not None:
+            path = Path(self.reuse_inputs_from)
+            object.__setattr__(self, "reuse_inputs_from", path if path.is_absolute() else repo / path)
         for name in ("phase0_hf_repo", "hf_shard_repo", "hf_repo"):
             val = getattr(self, name)
             object.__setattr__(self, name, (str(val).strip() or None) if val else None)
@@ -178,6 +182,8 @@ class Phase1RunConfig:
         if self.fail_on_gate:
             argv.append("--fail-on-gate")
         argv.extend(str(x) for x in self.extra_train_args)
+        if self.reuse_inputs_from is not None:
+            argv.extend(["--reuse-inputs-from", str(self.reuse_inputs_from)])
         return argv
 
 

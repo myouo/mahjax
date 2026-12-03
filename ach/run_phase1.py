@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional, Sequence
@@ -25,6 +26,27 @@ def _collect_shards(shard_dir: Optional[Path]) -> List[Path]:
     npz = sorted(shard_dir.glob("*.npz"))
     mm = sorted(p for p in shard_dir.glob("*.memmap") if p.is_dir())
     return npz + mm
+
+
+def reuse_phase1_input_cache(source_dir: Path, bundle_out_dir: Path) -> None:
+    """Copy only revalidated input caches, never critics or optimizer state."""
+    source = source_dir
+    if (source / "phase1_bundle").is_dir():
+        source = source / "phase1_bundle"
+    if source.resolve() == bundle_out_dir.resolve():
+        raise SystemExit(
+            "--reuse-inputs-from must point to a DIFFERENT run; previous critic state must remain separate"
+        )
+    if not source.is_dir():
+        raise SystemExit(f"Input-cache source does not exist: {source}")
+    bundle_out_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("macro_phi.pkl", "macro_phi_provenance.json", "macro_phi_history.json"):
+        src, dst = source / name, bundle_out_dir / name
+        if src.is_file() and not dst.exists():
+            shutil.copy2(src, dst)
+    if (source / "source_inputs").is_dir() and not (bundle_out_dir / "source_inputs").exists():
+        shutil.copytree(source / "source_inputs", bundle_out_dir / "source_inputs")
+    print(f"[Phase1] reused input caches from {source}; all provenance/parity checks remain enabled", flush=True)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -56,6 +78,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="Output root directory (writes artifacts under <out-dir>/phase1_bundle/)",
     )
     parser.add_argument("--preset", choices=("default", "tiny"), default="default")
+    parser.add_argument(
+        "--reuse-inputs-from",
+        type=Path,
+        help="Old phase1_bundle whose MacroPhi/source caches can be revalidated; never copy critics/optimizer",
+    )
     parser.add_argument(
         "--raw-data-dir",
         type=Path,
@@ -118,6 +145,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
 
     bundle_out_dir = args.out_dir / "phase1_bundle"
+    if args.reuse_inputs_from is not None:
+        reuse_phase1_input_cache(args.reuse_inputs_from, bundle_out_dir)
     cached_macro_phi = bundle_out_dir / "macro_phi.pkl"
 
     train_shards = _collect_shards(args.train_dir)

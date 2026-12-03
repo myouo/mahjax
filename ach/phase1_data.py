@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Dict, Sequence
+from typing import Callable, Dict, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -22,6 +22,9 @@ from ach.features import encode_full_phase0_step
 from ach.real_data import TenhouReader, TenhouRef, _stable_game_id, _tar_members, is_eligible_tenhou_events
 from mahjax.common.action import Action
 from mahjong_rl.data.mjai_parquet_converter import (
+    WALL_COMPLETIONS,
+    ParsedRound,
+    WallCompletion,
     _compute_final_scores_from_kyokus,
     _init_round_state_from_deck,
     parse_mjai_events_to_rounds,
@@ -135,17 +138,102 @@ def build_macro_source_dataset(refs: Sequence[TenhouRef], max_samples: int, seed
     }
 
 
-def run_source_shard_parity(  # noqa: C901 - independent replay and tensor audit
+class ShardParityMismatch(ValueError):
+    """A tensor mismatch; only known unknown-wall completion drift may retry."""
+
+    def __init__(self, member: str, row: int, tensor: str) -> None:
+        self.tensor = tensor
+        super().__init__(f"Parity mismatch: {member} row={row} tensor={tensor}")
+
+
+def _check_source_game(  # noqa: C901 - independent action replay with every stored field checked
+    member: str,
+    parsed: Sequence[ParsedRound],
+    rows: Dict[str, np.ndarray],
+    init_fn: Callable,
+    step_fn: Callable,
+    encode_fn: Callable,
+) -> tuple[int, float]:
+    cursor = 0
+    quant_error = 0.0
+    for pr in parsed:
+        st = init_fn(
+            pr.deck,
+            jnp.int8(pr.round_num),
+            jnp.int32(pr.honba),
+            jnp.int8(pr.kyotaku),
+            jnp.int8(pr.dealer),
+            pr.init_wind,
+            pr.scores,
+        )
+        ev_cursor = 0
+        for _ in range(2000):
+            if bool(st.round_state.terminated_round | st.terminated | st.truncated):
+                break
+            mask = np.asarray(st.legal_action_mask)
+            cp = int(st.current_player)
+            action = None
+            if ev_cursor < pr.n_events:
+                ta, ac = int(pr.ev_actors[ev_cursor]), int(pr.ev_actions[ev_cursor])
+                if ta == cp and mask[ac]:
+                    action = ac
+                elif ta == cp and 0 <= ac < 37 and int(st.round_state.last_draw) == ac and mask[Action.TSUMOGIRI]:
+                    action = Action.TSUMOGIRI
+                elif ta < 0 and ac == Action.KYUUSHU and mask[ac]:
+                    action = ac
+                if action is not None:
+                    ev_cursor += 1
+            if action is None:
+                if not mask[Action.PASS]:
+                    raise ValueError(f"Replay desync: {member}, round={pr.round_num}, event={ev_cursor}")
+                action = Action.PASS
+            if mask.sum() > 1:
+                enc = jax.device_get(encode_fn(st))
+                if cursor >= len(rows["action_id"]):
+                    raise ValueError(f"Shard missing rows for {member}")
+                for key, dtype in SHARD_DTYPES.items():
+                    if key == "game_id":
+                        continue
+                    if key == "action_id":
+                        expected = np.asarray(action, dtype=dtype)
+                    elif key == "final_rank":
+                        expected = np.asarray(np.argmax(pr.final_rank_matrix_4x4[cp]), dtype=dtype)
+                    else:
+                        raw = np.asarray(enc[key])
+                        expected = raw.astype(dtype)
+                        if np.issubdtype(dtype, np.floating):
+                            quant_error = max(quant_error, float(np.max(np.abs(raw - expected.astype(np.float32)))))
+                    if not np.array_equal(rows[key][cursor], expected):
+                        raise ShardParityMismatch(member, cursor, key)
+                cursor += 1
+            st = step_fn(st, jnp.int32(action), jax.random.PRNGKey(0))
+        else:
+            raise ValueError(f"Replay exceeded safety limit: {member}")
+        trailing_draw = ev_cursor == pr.n_events - 1 and pr.ev_actions[ev_cursor] == Action.KYUUSHU
+        if ev_cursor < pr.n_events and not trailing_draw:
+            raise ValueError(f"Unconsumed source actions: {member}")
+        if bool(st.truncated):
+            raise ValueError(f"Truncated source replay: {member}")
+    if cursor != len(rows["action_id"]):
+        raise ValueError(f"Shard has unmatched rows for {member}: {cursor}/{len(rows['action_id'])}")
+    return cursor, quant_error
+
+
+def run_source_shard_parity(
     val_shards: Sequence[Path | str],
     refs: Sequence[TenhouRef],
     *,
     num_games: int = 100,
     seed: int = 42,
+    verbose: bool = True,
 ) -> Dict[str, float]:
-    """Compare every stored tensor, label, action and step order against a fresh replay.
+    """Replay complete games against stored tensors using known completion versions.
 
-    No game is silently skipped. An incomplete replay, missing row or differing
-    private tensor invalidates this check immediately.
+    Unknown tiles were filled in sorted order before Phase 0 run3; run3 added
+    deterministic shuffling, but deliberately reused old shards. Try the current
+    completion first and retry ONLY a priv_live_wall mismatch with the historical
+    completion. Acceptance still requires ALL fields and ALL decisions of the
+    entire hanchan to match exactly. Corrupt tensors are never ignored or rewritten.
     """
     if len(refs) < num_games:
         raise ValueError(f"Parity needs {num_games} complete validation games, found {len(refs)}")
@@ -163,82 +251,46 @@ def run_source_shard_parity(  # noqa: C901 - independent replay and tensor audit
     env = mahjax.make("red_4p", round_mode="half", observe_type="dict", round_end="confirm")
     step_fn, encode_fn = jax.jit(env.step), jax.jit(encode_full_phase0_step)
     init_fn = jax.jit(_init_round_state_from_deck)
-    count = 0
-    quant_error = 0.0
+    count, quant_error = 0, 0.0
+    completions: Dict[WallCompletion, int] = {mode: 0 for mode in WALL_COMPLETIONS}
+    if verbose:
+        print(
+            f"[Phase1:Parity] replaying {num_games} complete validation hanchans; checking all public/private fields",
+            flush=True,
+        )
     with TenhouReader() as reader:
-        for ref in chosen:
+        for i, ref in enumerate(chosen):
             events = reader.read_events(ref)
-            parsed = parse_mjai_events_to_rounds(events, max_events_per_round=512)
-            if len(parsed) != sum(e.get("type") == "start_kyoku" for e in events):
-                raise ValueError(f"Incomplete round reconstruction: {ref.member}")
             source_table_rows(events)  # requires a complete source game
-            rows = stored[ref.game_id]
-            cursor = 0
-            for pr in parsed:
-                st = init_fn(
-                    pr.deck,
-                    jnp.int8(pr.round_num),
-                    jnp.int32(pr.honba),
-                    jnp.int8(pr.kyotaku),
-                    jnp.int8(pr.dealer),
-                    pr.init_wind,
-                    pr.scores,
+            failure = None
+            for completion in WALL_COMPLETIONS:
+                parsed = parse_mjai_events_to_rounds(events, max_events_per_round=512, wall_completion=completion)
+                if len(parsed) != sum(e.get("type") == "start_kyoku" for e in events):
+                    raise ValueError(f"Incomplete round reconstruction: {ref.member}")
+                try:
+                    steps, error = _check_source_game(
+                        ref.member, parsed, stored[ref.game_id], init_fn, step_fn, encode_fn
+                    )
+                except ShardParityMismatch as exc:
+                    if exc.tensor != "priv_live_wall":
+                        raise
+                    failure = exc
+                    continue
+                count += steps
+                quant_error = max(quant_error, error)
+                completions[completion] += 1
+                break
+            else:
+                raise ValueError(
+                    f"{failure}; neither shuffled_v1 nor historical sorted_v0 reproduces the stored game. "
+                    "Check raw-log/shard provenance; do not bypass private parity."
+                ) from failure
+            if verbose and (i == 0 or (i + 1) % 10 == 0 or i + 1 == num_games):
+                print(
+                    f"[Phase1:Parity] {i + 1}/{num_games} hanchans, {count:,} decisions, "
+                    f"wall_completion={dict(completions)}; all tensors exact",
+                    flush=True,
                 )
-                ev_cursor = 0
-                for _ in range(2000):
-                    if bool(st.round_state.terminated_round | st.terminated | st.truncated):
-                        break
-                    mask = np.asarray(st.legal_action_mask)
-                    cp = int(st.current_player)
-                    action = None
-                    if ev_cursor < pr.n_events:
-                        ta, ac = int(pr.ev_actors[ev_cursor]), int(pr.ev_actions[ev_cursor])
-                        if ta == cp and mask[ac]:
-                            action = ac
-                        elif (
-                            ta == cp and 0 <= ac < 37 and int(st.round_state.last_draw) == ac and mask[Action.TSUMOGIRI]
-                        ):
-                            action = Action.TSUMOGIRI
-                        elif ta < 0 and ac == Action.KYUUSHU and mask[ac]:
-                            action = ac
-                        if action is not None:
-                            ev_cursor += 1
-                    if action is None:
-                        if not mask[Action.PASS]:
-                            raise ValueError(f"Replay desync: {ref.member}, round={pr.round_num}, event={ev_cursor}")
-                        action = Action.PASS
-                    if mask.sum() > 1:
-                        enc = jax.device_get(encode_fn(st))
-                        if cursor >= len(rows["action_id"]):
-                            raise ValueError(f"Shard missing rows for {ref.member}")
-                        for key, dtype in SHARD_DTYPES.items():
-                            if key == "game_id":
-                                continue
-                            if key == "action_id":
-                                expected = np.asarray(action, dtype=dtype)
-                            elif key == "final_rank":
-                                expected = np.asarray(np.argmax(pr.final_rank_matrix_4x4[cp]), dtype=dtype)
-                            else:
-                                raw = np.asarray(enc[key])
-                                expected = raw.astype(dtype)
-                                if np.issubdtype(dtype, np.floating):
-                                    quant_error = max(
-                                        quant_error, float(np.max(np.abs(raw - expected.astype(np.float32))))
-                                    )
-                            if not np.array_equal(rows[key][cursor], expected):
-                                raise ValueError(f"Parity mismatch: {ref.member} row={cursor} tensor={key}")
-                        cursor += 1
-                        count += 1
-                    st = step_fn(st, jnp.int32(action), jax.random.PRNGKey(0))
-                else:
-                    raise ValueError(f"Replay exceeded safety limit: {ref.member}")
-                trailing_draw = ev_cursor == pr.n_events - 1 and pr.ev_actions[ev_cursor] == Action.KYUUSHU
-                if ev_cursor < pr.n_events and not trailing_draw:
-                    raise ValueError(f"Unconsumed source actions: {ref.member}")
-                if bool(st.truncated):
-                    raise ValueError(f"Truncated source replay: {ref.member}")
-            if cursor != len(rows["action_id"]):
-                raise ValueError(f"Shard has unmatched rows for {ref.member}: {cursor}/{len(rows['action_id'])}")
     return {
         "parity_games_checked": float(len(chosen)),
         "parity_steps_checked": float(count),
@@ -247,6 +299,8 @@ def run_source_shard_parity(  # noqa: C901 - independent replay and tensor audit
         "parity_private_exact": 1.0,
         "parity_quantization_max_err": quant_error,
         "parity_real_replay": 1.0,
+        "parity_wall_shuffled_v1_games": float(completions["shuffled_v1"]),
+        "parity_wall_sorted_v0_games": float(completions["sorted_v0"]),
     }
 
 
@@ -260,6 +314,7 @@ def prepare_phase1_source_inputs(
     seed: int = 42,
     max_train_samples: int = 1_500_000,
     max_val_samples: int = 200_000,
+    verbose: bool = True,
 ) -> tuple[Path, Path, Dict[str, float], str]:
     """Build compact source-backed caches, bound to content hashes of all input shards."""
     root = Path(out_dir)
@@ -270,7 +325,7 @@ def prepare_phase1_source_inputs(
     refs = discover_source_refs(raw_dir, tr_ids | va_ids)
     tr_refs = [r for r in refs if r.game_id in tr_ids]
     va_refs = [r for r in refs if r.game_id in va_ids]
-    parity = run_source_shard_parity(val_shards, va_refs, num_games=parity_games, seed=seed)
+    parity = run_source_shard_parity(val_shards, va_refs, num_games=parity_games, seed=seed, verbose=verbose)
     signature = hashlib.sha256()
     for paths in (train_shards, val_shards):
         for p in paths:
@@ -282,7 +337,7 @@ def prepare_phase1_source_inputs(
     with TenhouReader() as reader:
         for ref in refs:
             signature.update(json.dumps(reader.read_events(ref), sort_keys=True).encode())
-    signature.update(json.dumps([seed, max_train_samples, max_val_samples, 2]).encode())
+    signature.update(json.dumps([seed, max_train_samples, max_val_samples, 3]).encode())
     digest = signature.hexdigest()
     paths = root / "macro_openings_train.npz", root / "macro_openings_val.npz"
     meta = root / "source_manifest.json"

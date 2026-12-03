@@ -836,6 +836,7 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             seed=cfg.rollout.seed,
             max_train_samples=cfg.macro_phi.max_train_samples,
             max_val_samples=cfg.macro_phi.max_val_samples,
+            verbose=verbose,
         )
         macro_train, macro_val = [tr_path], [va_path]
     else:

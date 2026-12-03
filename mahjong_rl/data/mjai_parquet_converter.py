@@ -80,6 +80,12 @@ _ACTION_EVENT_TYPES = frozenset(
     {"dahai", "reach", "pon", "chi", "daiminkan", "ankan", "kakan", "hora", "ryukyoku"}
 )
 
+# Phase 0 run3 reused shards written before unknown-tile shuffling was added.
+# Keep that reconstruction available for strict replay of existing artifacts;
+# new conversions continue to use the unbiased shuffled completion by default.
+WallCompletion = Literal["shuffled_v1", "sorted_v0"]
+WALL_COMPLETIONS: Tuple[WallCompletion, ...] = ("shuffled_v1", "sorted_v0")
+
 _FULL_TILE_COUNTS = np.full((37,), 4, dtype=np.int32)
 _FULL_TILE_COUNTS[4] = 3
 _FULL_TILE_COUNTS[13] = 3
@@ -196,6 +202,7 @@ def _reconstruct_deck_and_actions(
     final_rank_mat: np.ndarray,
     init_wind: np.ndarray,
     max_events: int = 112,
+    wall_completion: WallCompletion = "shuffled_v1",
 ) -> Optional[ParsedRound]:
     """Reconstruct exact 136-tile MahJax `deck` and ordered `(actor, action)` sequence for one kyoku."""
     sk = kyoku_evs[0]
@@ -280,7 +287,7 @@ def _reconstruct_deck_and_actions(
     empty_slots = np.flatnonzero(deck == -1)
     if empty_slots.size != leftover.size:
         return None
-    if leftover.size > 1:
+    if leftover.size > 1 and wall_completion == "shuffled_v1":
         # Deterministically shuffle unseen tiles so dead wall (0..13) and undrawn
         # live wall (14..live_ix) are not systematically biased toward low/high tile IDs.
         digest = hashlib.blake2b(
@@ -337,15 +344,21 @@ def _reconstruct_deck_and_actions(
 def parse_mjai_game_to_rounds(
     events_str: str,
     max_events_per_round: int = 112,
+    *,
+    wall_completion: WallCompletion = "shuffled_v1",
 ) -> List[ParsedRound]:
     """Parse one MJAI JSONL game string into exact `ParsedRound` entries."""
     events = [json.loads(line) for line in events_str.splitlines() if line.strip()]
-    return parse_mjai_events_to_rounds(events, max_events_per_round=max_events_per_round)
+    return parse_mjai_events_to_rounds(
+        events, max_events_per_round=max_events_per_round, wall_completion=wall_completion
+    )
 
 
 def parse_mjai_events_to_rounds(
     events: Sequence[dict],
     max_events_per_round: int = 112,
+    *,
+    wall_completion: WallCompletion = "shuffled_v1",
 ) -> List[ParsedRound]:
     """Parse already-decoded MJAI events into exact `ParsedRound` entries.
 
@@ -354,7 +367,13 @@ def parse_mjai_events_to_rounds(
     136-tile wall from the deal, draws, dora markers and ura markers instead;
     this entry point lets the ACH real-data builder feed decoded MJAI events to
     that same reconstruction without re-serialising them as JSONL.
+
+    ``wall_completion`` affects only unobserved tiles. ``sorted_v0`` reproduces
+    pre-run3 shards for compatibility checks; it is never selected implicitly
+    by a new conversion. Observed deals, draws and actions remain unchanged.
     """
+    if wall_completion not in WALL_COMPLETIONS:
+        raise ValueError(f"Unknown wall completion {wall_completion!r}; expected one of {WALL_COMPLETIONS}")
     kyoku_slices: List[List[dict]] = []
     cur: List[dict] = []
     for ev in events:
@@ -391,7 +410,7 @@ def parse_mjai_events_to_rounds(
     parsed: List[ParsedRound] = []
     for ks in kyoku_slices:
         pr = _reconstruct_deck_and_actions(
-            ks, rank_mat, init_wind, max_events=max_events_per_round
+            ks, rank_mat, init_wind, max_events=max_events_per_round, wall_completion=wall_completion
         )
         if pr is not None:
             parsed.append(pr)

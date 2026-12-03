@@ -364,3 +364,134 @@ def test_phase1_source_parity_checks_private_tensors_and_openings(seedless_game,
     np.savez(shards[0], **arrays)
     with pytest.raises(ValueError, match="priv_live_wall"):
         run_source_shard_parity(shards, [ref], num_games=1)
+
+
+def _early_tsumo_events() -> List[dict]:
+    """An early win leaves unobserved tiles in both live and dead wall regions."""
+    from mahjong_rl.data.mjai_parquet_converter import _FULL_TILE_COUNTS
+
+    hand = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4]
+    remaining = _FULL_TILE_COUNTS.copy()
+    for tile in hand + [4, 31]:  # dealer's draw and dora marker
+        remaining[tile] -= 1
+    tiles = np.repeat(np.arange(37), remaining)
+    np.random.default_rng(19).shuffle(tiles)
+    hands = [hand] + [tiles[i * 13 : (i + 1) * 13].tolist() for i in range(3)]
+    return [
+        {"type": "start_game", "kyoku_first": 0, "aka_flag": True},
+        {
+            "type": "start_kyoku",
+            "bakaze": "E",
+            "kyoku": 1,
+            "honba": 0,
+            "kyotaku": 0,
+            "oya": 0,
+            "scores": [25000] * 4,
+            "dora_marker": "P",
+            "tehais": [[mjai.tile_to_mjai(int(t)) for t in h] for h in hands],
+        },
+        {"type": "tsumo", "actor": 0, "pai": "5m"},
+        {"type": "hora", "actor": 0, "target": 0, "pai": "5m", "deltas": [48000, -16000, -16000, -16000]},
+        {"type": "end_kyoku"},
+        {"type": "end_game"},
+    ]
+
+
+def _write_early_tsumo_shard(tmp_path: Path, events: List[dict], completion: str) -> Path:
+    from ach.data import SHARD_DTYPES
+    from mahjong_rl.data.mjai_parquet_converter import _init_round_state_from_deck
+
+    pr = parse_mjai_events_to_rounds(events, wall_completion=completion)[0]
+    st = jax.jit(_init_round_state_from_deck)(
+        pr.deck,
+        jnp.int8(pr.round_num),
+        jnp.int32(pr.honba),
+        jnp.int8(pr.kyotaku),
+        jnp.int8(pr.dealer),
+        pr.init_wind,
+        pr.scores,
+    )
+    enc = jax.device_get(jax.jit(encode_full_phase0_step)(st))
+    assert bool(st.legal_action_mask[Action.TSUMO])
+    arrays = {k: np.asarray(enc[k], dtype=dtype)[None] for k, dtype in SHARD_DTYPES.items() if k in enc}
+    arrays.update(
+        action_id=np.array([Action.TSUMO], np.uint8),
+        final_rank=np.array([0], np.uint8),
+        game_id=np.array([42], np.int64),
+    )
+    return save_shard(tmp_path, 0, arrays)
+
+
+@pytest.mark.parametrize("completion", ["shuffled_v1", "sorted_v0"])
+def test_phase1_recognizes_exact_historical_wall_completion(completion, tmp_path, capsys):
+    from ach.phase1_data import run_source_shard_parity
+
+    events = _early_tsumo_events()
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "game.json").write_text("\n".join(json.dumps(e) for e in events))
+    ref = TenhouRef(raw, "game.json", 2024, 0, 42)
+    shard = _write_early_tsumo_shard(tmp_path / "shards", events, completion)
+    original = shard.read_bytes()
+    report = run_source_shard_parity([shard], [ref], num_games=1)
+    assert report[f"parity_wall_{completion}_games"] == 1
+    assert report["parity_private_exact"] == 1
+    assert report["parity_steps_checked"] == 1
+    assert shard.read_bytes() == original
+    assert completion in capsys.readouterr().out
+
+    # Arbitrary private corruption cannot be explained by either completion.
+    arrays = load_shard(shard)
+    arrays["priv_live_wall"][0, 33, 0] = 2  # thermometer fields can only be 0 or 1
+    np.savez(shard, **arrays)
+    with pytest.raises(ValueError, match="neither shuffled_v1 nor historical sorted_v0"):
+        run_source_shard_parity([shard], [ref], num_games=1, verbose=False)
+
+    # Public corruption must fail immediately, including on historical shards.
+    _write_early_tsumo_shard(tmp_path / "shards", events, completion)
+    arrays = load_shard(shard)
+    arrays["spatial_obs"][0, 0, 0] += np.float16(1)
+    np.savez(shard, **arrays)
+    with pytest.raises(ValueError, match="tensor=spatial_obs"):
+        run_source_shard_parity([shard], [ref], num_games=1, verbose=False)
+
+
+def test_wall_completion_versions_preserve_recorded_tiles_and_actions():
+    from mahjong_rl.data.mjai_parquet_converter import parse_mjai_game_to_rounds
+
+    events = _early_tsumo_events()
+    current = parse_mjai_events_to_rounds(events)[0]
+    shuffled = parse_mjai_events_to_rounds(events, wall_completion="shuffled_v1")[0]
+    legacy = parse_mjai_game_to_rounds("\n".join(json.dumps(e) for e in events), wall_completion="sorted_v0")[0]
+    np.testing.assert_array_equal(current.deck, shuffled.deck)
+    assert not np.array_equal(shuffled.deck, legacy.deck)
+    # All four deals, the only observed live draw, and the dora marker are fixed.
+    observed = [*range(84, 136), 83, 9]
+    np.testing.assert_array_equal(shuffled.deck[observed], legacy.deck[observed])
+    np.testing.assert_array_equal(shuffled.ev_actions, legacy.ev_actions)
+    np.testing.assert_array_equal(shuffled.ev_actors, legacy.ev_actors)
+    np.testing.assert_array_equal(shuffled.final_rank_matrix_4x4, legacy.final_rank_matrix_4x4)
+    for pr in (shuffled, legacy):
+        from mahjong_rl.data.mjai_parquet_converter import _FULL_TILE_COUNTS
+
+        np.testing.assert_array_equal(np.bincount(pr.deck, minlength=37), _FULL_TILE_COUNTS)
+    with pytest.raises(ValueError, match="Unknown wall completion"):
+        parse_mjai_events_to_rounds(events, wall_completion="guess")
+
+
+def test_phase1_requires_one_wall_completion_for_the_entire_game(tmp_path):
+    from ach.phase1_data import run_source_shard_parity
+
+    first = _early_tsumo_events()
+    second = _early_tsumo_events()
+    second[1]["honba"] = 1
+    second[1]["scores"] = [73000, 9000, 9000, 9000]
+    a = load_shard(_write_early_tsumo_shard(tmp_path / "first", first, "sorted_v0"))
+    b = load_shard(_write_early_tsumo_shard(tmp_path / "second", second, "shuffled_v1"))
+    shard = save_shard(tmp_path / "mixed", 0, {k: np.concatenate([a[k], b[k]]) for k in a})
+    events = first[:-1] + second[1:]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "game.json").write_text("\n".join(json.dumps(e) for e in events))
+    with pytest.raises(ValueError, match="neither shuffled_v1 nor historical sorted_v0"):
+        run_source_shard_parity([shard], [TenhouRef(raw, "game.json", 2024, 0, 42)], num_games=1, verbose=False)

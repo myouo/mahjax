@@ -41,13 +41,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "--train-dir",
         type=Path,
         default=None,
-        help="Directory containing Phase 0 train shards (required unless cached macro_phi.pkl exists)",
+        help="Phase 0 train shards (always required for production provenance checks)",
     )
     parser.add_argument(
         "--val-dir",
         type=Path,
         default=None,
-        help="Directory containing Phase 0 val shards (required unless cached macro_phi.pkl exists)",
+        help="Phase 0 validation shards (always required for the real 100-game parity check)",
     )
     parser.add_argument(
         "--out-dir",
@@ -56,13 +56,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="Output root directory (writes artifacts under <out-dir>/phase1_bundle/)",
     )
     parser.add_argument("--preset", choices=("default", "tiny"), default="default")
+    parser.add_argument(
+        "--raw-data-dir",
+        type=Path,
+        default=None,
+        help="Original tenhou-houou yearly tars/directories matching the Phase 0 shard game IDs",
+    )
     parser.add_argument("--num-envs", type=int, default=None, help="Parallel rollout envs (auto-halves on TPU OOM)")
     parser.add_argument("--rollout-steps", type=int, default=None, help="Scan length T per rollout chunk")
-    parser.add_argument("--chunks-per-update", type=int, default=None, help="Rollout chunks collected per warmup update")
+    parser.add_argument(
+        "--chunks-per-update", type=int, default=None, help="Rollout chunks collected per warmup update"
+    )
     parser.add_argument("--num-updates", type=int, default=None, help="Number of frozen-backbone warmup updates")
     parser.add_argument("--dup-walls", type=int, default=None, help="Number of duplicate eval walls (default 128)")
     parser.add_argument("--dup-chunk-walls", type=int, default=None, help="Walls per duplicate eval chunk (default 16)")
-    parser.add_argument("--skip-dup-eval", action="store_true", help="Skip 128x4 self-check (gate_passed will be False)")
+    parser.add_argument(
+        "--skip-dup-eval", action="store_true", help="Skip 128x4 self-check (gate_passed will be False)"
+    )
     parser.add_argument(
         "--no-tpu-speed-gates",
         action="store_true",
@@ -112,7 +122,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     train_shards = _collect_shards(args.train_dir)
     val_shards = _collect_shards(args.val_dir)
-    if not (args.resume and cached_macro_phi.is_file()):
+    if cfg.gate.production or not (args.resume and cached_macro_phi.is_file()):
         if not train_shards or not val_shards:
             raise SystemExit(
                 "MacroPhiNet requires --train-dir and --val-dir with Phase 0 .npz shards "
@@ -120,6 +130,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
 
     phase0_bundle = Phase0Bundle.load(args.phase0_bundle_dir)
+    if cfg.gate.production and args.raw_data_dir is None:
+        raise SystemExit("--raw-data-dir is required for real 100-hanchan parity and exact opening tables")
     print(
         f"[Phase1] loaded Phase 0 bundle from {args.phase0_bundle_dir} "
         f"(best_step={phase0_bundle.best_step}, T*={phase0_bundle.optimal_temperature:.4f}, "
@@ -136,6 +148,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         run_dup_eval=not args.skip_dup_eval,
         resume=bool(args.resume),
         verbose=True,
+        raw_data_dir=args.raw_data_dir,
     )
     print(
         json.dumps(

@@ -13,7 +13,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ach.hf_sync import (
     _is_missing_repo,
@@ -53,12 +53,13 @@ class Phase1RunConfig:
         default_factory=lambda: _runtime_root() / "checkpoints" / "ach_phase0_run3" / "phase0_bundle"
     )
     shard_dir: Path = field(default_factory=lambda: _runtime_root() / "data" / "ach_phase0_tenhou")
+    raw_data_dir: Path = field(default_factory=lambda: _runtime_root() / "data" / "tenhou_houou")
     out_dir: Path = field(default_factory=lambda: _runtime_root() / "checkpoints" / "ach_phase1_run1")
     # Phase 1 training / eval knobs (defaults tuned for Colab TPU v5e-1 15.75 GB HBM)
     preset: str = "default"
     num_envs: int = 64
     rollout_steps: int = 256
-    chunks_per_update: int = 2
+    chunks_per_update: int = 4
     num_updates: int = 80
     dup_walls: int = 128
     dup_chunk_walls: int = 16
@@ -96,7 +97,7 @@ class Phase1RunConfig:
         if not repo.is_absolute():
             repo = Path.cwd() / repo
         object.__setattr__(self, "repo_dir", repo)
-        for name in ("phase0_bundle_dir", "shard_dir", "out_dir"):
+        for name in ("phase0_bundle_dir", "shard_dir", "raw_data_dir", "out_dir"):
             path = Path(getattr(self, name))
             if not path.is_absolute():
                 path = repo / path
@@ -146,6 +147,8 @@ class Phase1RunConfig:
             str(self.shard_dir / "train"),
             "--val-dir",
             str(self.shard_dir / "val"),
+            "--raw-data-dir",
+            str(self.raw_data_dir),
             "--out-dir",
             str(self.out_dir),
             "--preset",
@@ -303,18 +306,13 @@ def sync_phase1_to_hf(cfg: Phase1RunConfig, *, commit_message: Optional[str] = N
 
 
 def restore_phase1_inputs(cfg: Phase1RunConfig, *, force_shards: bool = False) -> Dict[str, Any]:
-    """Restore Phase 0 frozen bundle + Phase 1 cache + (if MacroPhi not cached) Phase 0 shards."""
+    """Restore the frozen bundle, exact-resume cache, shards and matching raw logs."""
     restore_phase0_bundle_for_phase1(cfg)
     if cfg.resume:
         restore_phase1_from_hf(cfg)
 
     shards_ready = local_shards_complete(cfg.shard_dir)
-    if cfg.resume and cfg.macro_phi_path.is_file() and not force_shards:
-        print(
-            f"[shards] cached MacroPhiNet found at {cfg.macro_phi_path}; "
-            "skipping 19 GB shard download (set force_shards=True to download anyway)."
-        )
-    elif shards_ready and not force_shards:
+    if shards_ready and not force_shards:
         print(f"[shards] local train/val shards are complete at {cfg.shard_dir}; skipping HF restore")
     elif cfg.hf_shard_repo:
         restore_phase0_shards_from_hf(
@@ -329,9 +327,16 @@ def restore_phase1_inputs(cfg: Phase1RunConfig, *, force_shards: bool = False) -
                 f"train/val shards under {cfg.shard_dir} are incomplete after restoring {cfg.hf_shard_repo}"
             )
     else:
-        raise RuntimeError(
-            f"MacroPhiNet requires Phase 0 train/val shards at {cfg.shard_dir} or hf_shard_repo."
-        )
+        raise RuntimeError(f"MacroPhiNet requires Phase 0 train/val shards at {cfg.shard_dir} or hf_shard_repo.")
+
+    if cfg.preset != "tiny":
+        from ach.real_data import download_tenhou_years
+
+        manifest = _load_json(cfg.shard_dir / "manifest.json") or {}
+        years = manifest.get("years")
+        if not years:
+            raise RuntimeError("Shard manifest must declare source years for exact Phase 1 replay")
+        download_tenhou_years(years, cfg.raw_data_dir)
 
     return {
         "phase0_bundle_ready": phase0_bundle_ready(cfg),
@@ -440,12 +445,14 @@ def show_phase1_report(cfg: Phase1RunConfig) -> Dict[str, Any]:
             f"critic_max_delta={metrics.get('critic_max_delta', float('nan')):.4f}"
         )
 
-    failed = gate_report.get("failed_checks") or []
+    failed = gate_report.get("failed_checks") or manifest.get("failed_checks") or []
     print("-" * 82)
     if failed:
         print(f"FAILED checks ({len(failed)}): " + ", ".join(str(x) for x in failed))
-    else:
+    elif manifest.get("gate_passed"):
         print("All D1--D5 checks passed. Ready to freeze `phase1_ready.pkl` for Phase 2.")
+    else:
+        print(f"Phase 1 is not ready (stage={manifest.get('stage', 'validation')}); no ready bundle was exported.")
     print("=" * 82)
     return manifest
 
@@ -471,10 +478,7 @@ def train_phase1_pipeline(
             restore_phase1_from_hf(cfg)
         uploader = _Phase1HFUploader(cfg)
         if uploader.start():
-            print(
-                f"[hf] Phase 1 sync every {cfg.hf_sync_interval_sec}s -> "
-                f"{_repo_url(cfg.hf_repo, 'model')}"
-            )
+            print(f"[hf] Phase 1 sync every {cfg.hf_sync_interval_sec}s -> {_repo_url(cfg.hf_repo, 'model')}")
         else:
             uploader = None
 

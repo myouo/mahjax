@@ -17,6 +17,7 @@ TPU v5e-1 (15.75 GB HBM, bf16 MXU) engineering principles:
 from __future__ import annotations
 
 import time
+from functools import lru_cache
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import jax
@@ -68,13 +69,13 @@ def compute_alpha_rb(
 
 
 def compute_simplex_td_lambda_targets(
-    teacher_prob: jnp.ndarray,      # [T, B, 4] stop-gradient Teacher rank probs
-    final_rank_oh: jnp.ndarray,     # [T, B, 4] terminal hanchan rank one-hot
-    macro_phi_prob: jnp.ndarray,    # [T, B, 4] frozen MacroPhi distribution at next kyoku start
-    done_hanchan: jnp.ndarray,      # [T, B] bool
-    done_kyoku: jnp.ndarray,        # [T, B] bool
-    alpha_rb: jnp.ndarray,          # [T, B] float32
-    last_teacher_prob: jnp.ndarray, # [B, 4] bootstrap distribution at T
+    teacher_prob: jnp.ndarray,  # [T, B, 4] stop-gradient Teacher rank probs
+    final_rank_oh: jnp.ndarray,  # [T, B, 4] terminal hanchan rank one-hot
+    macro_phi_prob: jnp.ndarray,  # [T, B, 4] frozen MacroPhi distribution at next kyoku start
+    done_hanchan: jnp.ndarray,  # [T, B] bool
+    done_kyoku: jnp.ndarray,  # [T, B] bool
+    alpha_rb: jnp.ndarray,  # [T, B] float32
+    last_teacher_prob: jnp.ndarray,  # [B, 4] bootstrap distribution at T
     lambda_v: float = 0.95,
 ) -> jnp.ndarray:
     """Single-stream Simplex TD(lambda) with kyoku-boundary Rao-Blackwell blending.
@@ -114,15 +115,16 @@ def compute_simplex_td_lambda_targets(
 
 
 def compute_simplex_td_lambda_targets_4seat(
-    teacher_prob: jnp.ndarray,       # [T, E, 4] Teacher rank probs for acting seat cp[t, e]
-    current_player: jnp.ndarray,     # [T, E] int32 acting seat in 0..3
+    teacher_prob: jnp.ndarray,  # [T, E, 4] Teacher rank probs for acting seat cp[t, e]
+    current_player: jnp.ndarray,  # [T, E] int32 acting seat in 0..3
     final_rank_all_oh: jnp.ndarray,  # [T, E, 4, 4] all-4-seat final rank one-hot at done_hanchan
-    macro_phi_all: jnp.ndarray,      # [T, E, 4, 4] all-4-seat MacroPhi at post-transition state
-    done_hanchan: jnp.ndarray,       # [T, E] bool
-    done_kyoku: jnp.ndarray,         # [T, E] bool
-    alpha_rb: jnp.ndarray,           # [T, E] float32
-    last_prob_all: jnp.ndarray,      # [E, 4, 4] bootstrap distribution for all 4 seats at T
+    macro_phi_all: jnp.ndarray,  # [T, E, 4, 4] all-4-seat MacroPhi at post-transition state
+    done_hanchan: jnp.ndarray,  # [T, E] bool
+    done_kyoku: jnp.ndarray,  # [T, E] bool
+    alpha_rb: jnp.ndarray,  # [T, E] float32
+    last_prob_all: jnp.ndarray,  # [E, 4, 4] bootstrap distribution for all 4 seats at T
     lambda_v: float = 0.95,
+    decision_mask: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """4-seat temporally-aligned Rao-Blackwell Simplex TD(lambda) targets `[T, E, 4]`.
 
@@ -145,7 +147,7 @@ def compute_simplex_td_lambda_targets_4seat(
     env_idx = jnp.arange(num_envs, dtype=jnp.int32)
 
     def _step(carry_all, inputs):
-        tea_p, cp, y_all, phi_all, d_han, d_kyo, a_rb = inputs
+        tea_p, cp, y_all, phi_all, d_han, d_kyo, a_rb, valid = inputs
         # Transition boundary updates apply simultaneously to all 4 seats.
         kyoku_blend_all = (1.0 - a_rb[:, None, None]) * carry_all + a_rb[:, None, None] * phi_all
         post_all = jnp.where(
@@ -157,7 +159,9 @@ def compute_simplex_td_lambda_targets_4seat(
         target_t = post_all[env_idx, cp, :]  # (E, 4)
         # For earlier turns of seat `cp`, blend `tea_p` at step `t` with `target_t`.
         prev_carry_cp = (1.0 - lam) * tea_p + lam * target_t  # (E, 4)
-        next_carry_all = post_all.at[env_idx, cp, :].set(prev_carry_cp)
+        next_carry_all = post_all.at[env_idx, cp, :].set(
+            jnp.where(valid[:, None], prev_carry_cp, post_all[env_idx, cp])
+        )
         return next_carry_all, target_t
 
     _, targets = jax.lax.scan(
@@ -171,6 +175,7 @@ def compute_simplex_td_lambda_targets_4seat(
             done_hanchan.astype(jnp.bool_),
             done_kyoku.astype(jnp.bool_),
             alpha_rb.astype(jnp.float32),
+            jnp.ones_like(current_player, jnp.bool_) if decision_mask is None else decision_mask,
         ),
         reverse=True,
     )
@@ -178,15 +183,16 @@ def compute_simplex_td_lambda_targets_4seat(
 
 
 def compute_4seat_sparse_gae(
-    v_student: jnp.ndarray,           # [T, E] expected normalized pt for acting seat cp[t, e]
-    current_player: jnp.ndarray,      # [T, E] int32
-    final_rank_all_oh: jnp.ndarray,   # [T, E, 4, 4] all-4-seat terminal rank one-hot
-    done_hanchan: jnp.ndarray,        # [T, E] bool
-    last_v_all: jnp.ndarray,          # [E, 4] bootstrap V at T for all 4 seats
+    v_student: jnp.ndarray,  # [T, E] expected normalized pt for acting seat cp[t, e]
+    current_player: jnp.ndarray,  # [T, E] int32
+    final_rank_all_oh: jnp.ndarray,  # [T, E, 4, 4] all-4-seat terminal rank one-hot
+    done_hanchan: jnp.ndarray,  # [T, E] bool
+    last_v_all: jnp.ndarray,  # [E, 4] bootstrap V at T for all 4 seats
     *,
     gamma: float = 1.0,
     gae_lambda: float = 0.96,
     rank_points: Sequence[float] = NORMALIZED_7D_POINTS,
+    decision_mask: jnp.ndarray | None = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Compute strictly sparse-reward 4-seat GAE `(advantages [T, E], returns [T, E])`.
 
@@ -211,7 +217,7 @@ def compute_4seat_sparse_gae(
 
     def _step(carry, inputs):
         carry_v, carry_gae, carry_r = carry
-        v_t, cp, r_term_all, d_han = inputs
+        v_t, cp, r_term_all, d_han, valid = inputs
         z = jnp.zeros_like(carry_v)
         post_v = jnp.where(d_han[:, None], z, carry_v)
         post_gae = jnp.where(d_han[:, None], z, carry_gae)
@@ -224,9 +230,9 @@ def compute_4seat_sparse_gae(
         delta_t = r_cp + g * v_next_cp - v_t
         adv_t = delta_t + g * lam * gae_next_cp
 
-        next_v = post_v.at[env_idx, cp].set(v_t)
-        next_gae = post_gae.at[env_idx, cp].set(adv_t)
-        next_r = post_r.at[env_idx, cp].set(jnp.float32(0.0))
+        next_v = post_v.at[env_idx, cp].set(jnp.where(valid, v_t, post_v[env_idx, cp]))
+        next_gae = post_gae.at[env_idx, cp].set(jnp.where(valid, adv_t, post_gae[env_idx, cp]))
+        next_r = post_r.at[env_idx, cp].set(jnp.where(valid, 0.0, post_r[env_idx, cp]))
         return (next_v, next_gae, next_r), adv_t
 
     _, adv = jax.lax.scan(
@@ -237,6 +243,7 @@ def compute_4seat_sparse_gae(
             current_player.astype(jnp.int32),
             term_r_all,
             done_hanchan.astype(jnp.bool_),
+            jnp.ones_like(current_player, jnp.bool_) if decision_mask is None else decision_mask,
         ),
         reverse=True,
     )
@@ -245,9 +252,9 @@ def compute_4seat_sparse_gae(
 
 
 def tag_deal_in_steps_4seat(
-    current_player: jnp.ndarray,   # [T, E] int32
-    deal_in_seat: jnp.ndarray,     # [T, E] int32 (-1 if no RON on step t, else 0..3)
-    done_hanchan: jnp.ndarray,     # [T, E] bool
+    current_player: jnp.ndarray,  # [T, E] int32
+    deal_in_seat: jnp.ndarray,  # [T, E] int32 (-1 if no RON on step t, else 0..3)
+    done_hanchan: jnp.ndarray,  # [T, E] bool
 ) -> jnp.ndarray:
     """Attribute each RON deal-in event back to the dealing-in seat's exact discard step `[T, E]`."""
     num_envs = current_player.shape[1]
@@ -295,7 +302,7 @@ def _pearson_corr_np(x: np.ndarray, y: np.ndarray) -> float:
 
 def evaluate_sparse_gae_probe(
     rollout: Dict[str, Any],
-    student_probs: jnp.ndarray,       # [T, E, 4]
+    student_probs: jnp.ndarray,  # [T, E, 4]
     last_student_v_all: jnp.ndarray,  # [E, 4]
     warmup_cfg: WarmupTrainConfig = WarmupTrainConfig(),
 ) -> Dict[str, float]:
@@ -312,23 +319,38 @@ def evaluate_sparse_gae_probe(
         gamma=warmup_cfg.gae_gamma,
         gae_lambda=warmup_cfg.gae_lambda,
         rank_points=warmup_cfg.gae_rank_points,
+        decision_mask=(
+            rollout.get("valid_step", jnp.ones_like(rollout["done_hanchan"]))
+            & rollout.get("nontrivial", jnp.ones_like(rollout["done_hanchan"]))
+        ),
+    )
+    # A later third RON voids earlier RON declarations in the same kyoku.
+    triple = rollout.get("triple_ron", jnp.zeros_like(rollout["done_hanchan"]))
+
+    def _voided(carry, inputs):
+        d_kyo, abort = inputs
+        flag = jnp.where(d_kyo, False, carry) | abort
+        return flag, flag
+
+    _, voided = jax.lax.scan(
+        _voided,
+        jnp.zeros(triple.shape[1:], jnp.bool_),
+        (rollout.get("done_kyoku", rollout["done_hanchan"]), triple),
+        reverse=True,
     )
     is_di = tag_deal_in_steps_4seat(
         rollout["current_player"],
-        rollout["deal_in_seat"],
+        jnp.where(voided, -1, rollout["deal_in_seat"]),
         rollout["done_hanchan"],
     )
 
     adv_np = np.asarray(jax.device_get(adv), dtype=np.float64)
     ret_np = np.asarray(jax.device_get(returns), dtype=np.float64)
-    win_np = np.asarray(jax.device_get(rollout["is_win_actor"]), dtype=bool)
+    win_np = np.asarray(jax.device_get(rollout["is_win_actor"] & ~voided), dtype=bool)
     di_np = np.asarray(jax.device_get(is_di), dtype=bool)
-    done_han_np = np.asarray(jax.device_get(rollout["done_hanchan"]), dtype=bool)
 
-    # Restrict statistics to decisions belonging to completed hanchans when available,
-    # eliminating artificial truncation bias at the tail of the buffer.
-    has_completed = np.cumsum(done_han_np[::-1], axis=0)[::-1] > 0
-    mask = has_completed if np.sum(has_completed) >= 64 else np.ones_like(has_completed, dtype=bool)
+    mask = np.asarray(jax.device_get(rollout.get("valid_step", jnp.ones_like(rollout["done_hanchan"]))), bool)
+    mask &= np.asarray(jax.device_get(rollout.get("nontrivial", jnp.ones_like(rollout["done_hanchan"]))), bool)
 
     adv_m = adv_np[mask]
     win_m = win_np[mask]
@@ -364,9 +386,7 @@ def _batch_auto_reset(
     def _do_reset(_):
         fresh = jax.vmap(env.init)(reset_keys)
         return jax.tree_util.tree_map(
-            lambda new, old: jnp.where(
-                done.reshape((-1,) + (1,) * (old.ndim - 1)), new, old
-            ),
+            lambda new, old: jnp.where(done.reshape((-1,) + (1,) * (old.ndim - 1)), new, old),
             fresh,
             states,
         )
@@ -411,9 +431,7 @@ def desync_hanchan_envs(
             reset_ks = jax.random.split(k_r, num_envs)
             reset_next = _batch_auto_reset(env, raw_next, done, reset_ks, mode=reset_mode)
             out_st = jax.tree_util.tree_map(
-                lambda new, old: jnp.where(
-                    active.reshape((-1,) + (1,) * (old.ndim - 1)), new, old
-                ),
+                lambda new, old: jnp.where(active.reshape((-1,) + (1,) * (old.ndim - 1)), new, old),
                 reset_next,
                 st,
             )
@@ -427,6 +445,7 @@ def desync_hanchan_envs(
     return _run_stagger(env_state, target_steps, k_run)
 
 
+@lru_cache(maxsize=8)
 def build_phase1_selfplay_rollout_fn(
     model_cfg: ModelConfig,
     rollout_cfg: RolloutConfig,
@@ -435,6 +454,8 @@ def build_phase1_selfplay_rollout_fn(
     num_envs: Optional[int] = None,
     rollout_steps: Optional[int] = None,
     return_training_obs: bool = True,
+    auto_reset: bool = True,
+    with_opponents: bool = False,
 ) -> Callable[[Any, jax.Array, Any, Any], Tuple[Any, jax.Array, Dict[str, jnp.ndarray]]]:
     """Build a single-compile `@jax.jit` rollout function for `4x BC` Phase 1 collection.
 
@@ -461,6 +482,8 @@ def build_phase1_selfplay_rollout_fn(
         rng_key: jax.Array,
         model_params: Any,
         macro_phi_params: Any,
+        opp_params: Any = None,
+        learner_seats: Any = None,
     ) -> Tuple[Any, jax.Array, Dict[str, jnp.ndarray]]:
         def _scan_step(carry, _):
             st, k = carry
@@ -468,6 +491,9 @@ def build_phase1_selfplay_rollout_fn(
 
             clean_st = jax.vmap(clean_auto_reset_state)(st)
             enc = jax.vmap(encode_full_phase0_step)(clean_st)
+            # Phase 0 learns from compact fp16 shards. Match that exact public
+            # input representation in online collection and critic updates.
+            enc["spatial_obs"] = enc["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
             cp = clean_st.current_player.astype(jnp.int32)  # (E,)
 
             out = model.apply(
@@ -479,7 +505,16 @@ def build_phase1_selfplay_rollout_fn(
                 priv_opp_red=enc["priv_opp_red"],
                 priv_live_wall=enc["priv_live_wall"],
             )
-            pol_logits = out["policy_logits"].astype(jnp.float32) / temp
+            pol_logits = out["policy_logits"].astype(jnp.float32)
+            if with_opponents:
+                opp_logits = model.apply(
+                    opp_params,
+                    spatial_obs=enc["spatial_obs"],
+                    event_tokens=enc["event_tokens"],
+                    event_mask=enc["event_mask"],
+                )["policy_logits"]
+                pol_logits = jnp.where((cp == learner_seats)[:, None], pol_logits, opp_logits)
+            pol_logits = pol_logits / temp
             legal = enc["legal_mask"]
             log_probs = masked_log_softmax(pol_logits, legal)
             masked_logits = jnp.where(legal, pol_logits, NEG_INF)
@@ -493,7 +528,15 @@ def build_phase1_selfplay_rollout_fn(
 
             step_keys = jax.random.split(k_step, e_size)
             raw_next = jax.vmap(env.step)(st, acts, step_keys)
-            done_han = (raw_next.terminated | raw_next.truncated).astype(jnp.bool_)
+            was_done = st.terminated | st.truncated
+            valid_step = ~was_done if not auto_reset else jnp.ones((e_size,), dtype=jnp.bool_)
+            done_han = (raw_next.terminated & valid_step).astype(jnp.bool_)
+            truncated = raw_next.truncated & valid_step
+            if not auto_reset:
+                raw_next = jax.tree_util.tree_map(
+                    lambda old, new: jnp.where(was_done.reshape((-1,) + (1,) * (old.ndim - 1)), old, new), st, raw_next
+                )
+
             done_kyo = (
                 (raw_next.round_state.round != st.round_state.round)
                 | (raw_next.round_state.honba != st.round_state.honba)
@@ -502,30 +545,41 @@ def build_phase1_selfplay_rollout_fn(
             ).astype(jnp.bool_)
 
             # Final ranks for ALL 4 seats from pre-reset `raw_next` (valid at `done_han`).
-            ranks_all = compute_all_seat_ranks(
-                raw_next.round_state.score, raw_next.round_state.init_wind
-            )  # (E, 4)
+            ranks_all = compute_all_seat_ranks(raw_next.round_state.score, raw_next.round_state.init_wind)  # (E, 4)
             final_rank_all_oh = jax.nn.one_hot(ranks_all, NUM_PLAYERS, dtype=jnp.uint8)  # (E, 4, 4)
 
             # Macro-table potential p_Phi(M_{k+1}) for ALL 4 seats at post-transition state.
-            macro_feats_next = jax.vmap(encode_macro_features_from_state)(raw_next)  # (E, 4, 12)
-            macro_phi_all = predict_macro_phi_probs(
-                macro_phi_params, macro_feats_next, cfg=macro_phi_cfg
-            )  # (E, 4, 4) fp32
+            def _boundary_macro(_):
+                feats = jax.vmap(encode_macro_features_from_state)(raw_next)
+                return predict_macro_phi_probs(macro_phi_params, feats, cfg=macro_phi_cfg)
+
+            macro_phi_all = jax.lax.cond(
+                jnp.any(done_kyo & ~done_han),
+                _boundary_macro,
+                lambda _: jnp.full((e_size, 4, 4), 0.25, jnp.float32),
+                None,
+            )
 
             # Win & deal-in indicators for GAE probe diagnostics (triple-ron excluded).
             is_ron = acts == Action.RON
             is_triple_ron = is_ron & (jnp.sum(st.pending_winners.astype(jnp.int32), axis=-1) >= 2)
             is_valid_ron = is_ron & ~is_triple_ron
             is_win_actor = ((acts == Action.TSUMO) | is_valid_ron).astype(jnp.bool_)
-            deal_in_seat = jnp.where(
-                is_valid_ron, st.round_state.last_player.astype(jnp.int32), jnp.int32(-1)
-            ).astype(jnp.int8)
+            deal_in_seat = jnp.where(is_valid_ron, st.round_state.last_player.astype(jnp.int32), jnp.int32(-1)).astype(
+                jnp.int8
+            )
 
             reset_keys = jax.random.split(k_reset, e_size)
-            next_st = _batch_auto_reset(env, raw_next, done_han, reset_keys, mode=reset_mode)
+            next_st = (
+                _batch_auto_reset(env, raw_next, done_han | truncated, reset_keys, mode=reset_mode)
+                if auto_reset
+                else raw_next
+            )
 
             item: Dict[str, jnp.ndarray] = {
+                "valid_step": valid_step,
+                "truncated": truncated,
+                "nontrivial": jnp.sum(legal, axis=-1) > 1,
                 "current_player": cp.astype(jnp.int8),
                 "action": acts.astype(jnp.int8),
                 "logp": chosen_logp.astype(jnp.float32),
@@ -536,7 +590,11 @@ def build_phase1_selfplay_rollout_fn(
                 "done_hanchan": done_han,
                 "done_kyoku": done_kyo,
                 "round_num": enc["round_num"].astype(jnp.int8),
+                "macro_before": jax.vmap(encode_macro_features_from_state)(clean_st)[jnp.arange(e_size), cp],
+                "macro_table_before": jax.vmap(encode_macro_features_from_state)(clean_st),
+                "opening_step": clean_st.round_state.round_step == 0,
                 "is_win_actor": is_win_actor,
+                "triple_ron": is_triple_ron,
                 "deal_in_seat": deal_in_seat,
             }
             if return_training_obs:
@@ -551,30 +609,73 @@ def build_phase1_selfplay_rollout_fn(
 
         (final_st, final_k), traj = jax.lax.scan(_scan_step, (env_state, rng_key), None, length=t_steps)
 
-        # Compute 4-seat bootstrap distributions at truncation boundary `T`.
-        last_macro_feats = jax.vmap(encode_macro_features_from_state)(final_st)  # (E, 4, 12)
-        last_macro_probs = predict_macro_phi_probs(
-            macro_phi_params, last_macro_feats, cfg=macro_phi_cfg
-        )  # (E, 4, 4)
-        # Also evaluate Teacher & Student at `final_st` for its active seat `cp_last`.
-        clean_last = jax.vmap(clean_auto_reset_state)(final_st)
-        enc_last = jax.vmap(encode_full_phase0_step)(clean_last)
-        out_last = model.apply(
-            model_params,
-            spatial_obs=enc_last["spatial_obs"],
-            event_tokens=enc_last["event_tokens"],
-            event_mask=enc_last["event_mask"],
-            priv_opp_hands=enc_last["priv_opp_hands"],
-            priv_opp_red=enc_last["priv_opp_red"],
-            priv_live_wall=enc_last["priv_live_wall"],
-        )
-        last_cp = clean_last.current_player.astype(jnp.int32)
-        env_idx = jnp.arange(e_size, dtype=jnp.int32)
-        last_tea_cp = jax.nn.softmax(out_last["teacher_rank_logits"].astype(jnp.float32), axis=-1)
-        last_stu_cp = jax.nn.softmax(out_last["student_rank_logits"].astype(jnp.float32), axis=-1)
+        # Continue a copy of each trajectory until EVERY seat has either a next
+        # real decision or a true terminal return. Inactive players are never
+        # encoded as if it were their turn, and MacroPhi is never a tail value.
+        def _tail_cond(carry):
+            _, _, _, _, known, steps = carry
+            return jnp.any(~known) & (steps < rollout_cfg.bootstrap_max_steps)
 
-        traj["last_teacher_prob_all"] = last_macro_probs.at[env_idx, last_cp, :].set(last_tea_cp)
-        traj["last_student_prob_all"] = last_macro_probs.at[env_idx, last_cp, :].set(last_stu_cp)
+        def _tail_body(carry):
+            st, key, tea_all, stu_all, known, steps = carry
+            key, ka, ks = jax.random.split(key, 3)
+            enc = jax.vmap(encode_full_phase0_step)(jax.vmap(clean_auto_reset_state)(st))
+            enc["spatial_obs"] = enc["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
+            cp = st.current_player.astype(jnp.int32)
+            idx = jnp.arange(e_size)
+            out = model.apply(
+                model_params,
+                spatial_obs=enc["spatial_obs"],
+                event_tokens=enc["event_tokens"],
+                event_mask=enc["event_mask"],
+                priv_opp_hands=enc["priv_opp_hands"],
+                priv_opp_red=enc["priv_opp_red"],
+                priv_live_wall=enc["priv_live_wall"],
+            )
+            tea = jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
+            stu = jax.nn.softmax(out["student_rank_logits"].astype(jnp.float32), axis=-1)
+            decision = jnp.sum(enc["legal_mask"], axis=-1) > 1
+            take = ~known[idx, cp] & decision & ~st.terminated & ~st.truncated
+            tea_all = tea_all.at[idx, cp].set(jnp.where(take[:, None], tea, tea_all[idx, cp]))
+            stu_all = stu_all.at[idx, cp].set(jnp.where(take[:, None], stu, stu_all[idx, cp]))
+            known = known.at[idx, cp].set(known[idx, cp] | take)
+            logits = out["policy_logits"].astype(jnp.float32)
+            if with_opponents:
+                opp_logits = model.apply(
+                    opp_params,
+                    spatial_obs=enc["spatial_obs"],
+                    event_tokens=enc["event_tokens"],
+                    event_mask=enc["event_mask"],
+                )["policy_logits"]
+                logits = jnp.where((cp == learner_seats)[:, None], logits, opp_logits)
+            acts = jax.vmap(jax.random.categorical)(
+                jax.random.split(ka, e_size), jnp.where(enc["legal_mask"], logits / temp, NEG_INF)
+            ).astype(jnp.int32)
+            nxt = jax.vmap(env.step)(st, acts, jax.random.split(ks, e_size))
+            ranks = compute_all_seat_ranks(nxt.round_state.score, nxt.round_state.init_wind)
+            terminal = nxt.terminated[:, None] & ~known
+            oh = jax.nn.one_hot(ranks, 4, dtype=jnp.float32)
+            tea_all = jnp.where(terminal[:, :, None], oh, tea_all)
+            stu_all = jnp.where(terminal[:, :, None], oh, stu_all)
+            known |= terminal
+            return nxt, key, tea_all, stu_all, known, steps + 1
+
+        initial_done = final_st.terminated[:, None]
+        initial_ranks = compute_all_seat_ranks(final_st.round_state.score, final_st.round_state.init_wind)
+        initial_probs = jnp.where(initial_done[:, :, None], jax.nn.one_hot(initial_ranks, 4), 0.25)
+        initial_known = jnp.broadcast_to(initial_done, (e_size, 4))
+        if not auto_reset:
+            # Complete-game validation needs no bootstrap; all retained targets
+            # are actual terminal labels.
+            initial_known = jnp.ones_like(initial_known)
+        _, _, tea_all, stu_all, known, _ = jax.lax.while_loop(
+            _tail_cond,
+            _tail_body,
+            (final_st, jax.random.fold_in(final_k, 31337), initial_probs, initial_probs, initial_known, jnp.int32(0)),
+        )
+        traj["last_teacher_prob_all"] = tea_all
+        traj["last_student_prob_all"] = stu_all
+        traj["bootstrap_valid"] = jnp.all(known) & ~jnp.any(final_st.truncated)
         return final_st, final_k, traj
 
     return _rollout
@@ -619,6 +720,7 @@ def build_phase1_multi_seat_rollout_fn(
 
             clean_st = jax.vmap(clean_auto_reset_state)(st)
             pub = jax.vmap(encode_public_obs)(clean_st)
+            pub["spatial_obs"] = pub["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
             cp = clean_st.current_player.astype(jnp.int32)
 
             logits_learner = model.apply(
@@ -647,9 +749,7 @@ def build_phase1_multi_seat_rollout_fn(
             next_st = _batch_auto_reset(env, raw_next, done_han, reset_keys, mode=reset_mode)
             return (next_st, k), done_han
 
-        (final_st, final_k), done_hist = jax.lax.scan(
-            _scan_step, (env_state, rng_key), None, length=t_steps
-        )
+        (final_st, final_k), done_hist = jax.lax.scan(_scan_step, (env_state, rng_key), None, length=t_steps)
         return final_st, final_k, jnp.sum(done_hist, dtype=jnp.int32)
 
     return _rollout_swap
@@ -694,14 +794,6 @@ def run_rollout_with_oom_fallback(
             # Trigger compilation once cleanly
             test_st, test_k, _ = rollout_fn(env_state, rng, model_params, macro_phi_params)
             jax.block_until_ready(test_k)
-            if rollout_cfg.stagger_envs:
-                test_st, test_k = desync_hanchan_envs(
-                    env,
-                    test_st,
-                    test_k,
-                    max_stagger_steps=min(240, max(32, t_steps)),
-                    reset_mode=rollout_cfg.reset_mode,
-                )
             return e_cur, test_st, test_k, rollout_fn
         except Exception as exc:
             if not _is_compile_oom(exc) or e_cur <= 1:
@@ -743,9 +835,7 @@ def benchmark_rollout_and_opponent_swap(
 
     # 2. Zero-recompile PyTree opponent-swap check (short T for fast overhead check)
     swap_t = min(64, t_steps)
-    swap_fn = build_phase1_multi_seat_rollout_fn(
-        model_cfg, rollout_cfg, num_envs=num_envs, rollout_steps=swap_t
-    )
+    swap_fn = build_phase1_multi_seat_rollout_fn(model_cfg, rollout_cfg, num_envs=num_envs, rollout_steps=swap_t)
     learner_seats = jnp.arange(num_envs, dtype=jnp.int32) % NUM_PLAYERS
     opp_a = jax.tree_util.tree_map(lambda x: x * jnp.float32(1.0), model_params)
     opp_b = jax.tree_util.tree_map(lambda x: x * jnp.float32(0.9999), model_params)
@@ -763,18 +853,22 @@ def benchmark_rollout_and_opponent_swap(
         steady_times.append(time.perf_counter() - ts)
     t_steady = float(np.median(steady_times))
 
-    # Swapped PyTree timing with opp_b (must NOT recompile!)
-    ts = time.perf_counter()
-    st, k, done_b = swap_fn(st, k, model_params, opp_b, learner_seats)
-    jax.block_until_ready(done_b)
-    t_swap = float(time.perf_counter() - ts)
+    cache_before = swap_fn._cache_size()
+    swapped_times = []
+    for _ in range(3):
+        ts = time.perf_counter()
+        st, k, done_b = swap_fn(st, k, model_params, opp_b, learner_seats)
+        jax.block_until_ready(done_b)
+        swapped_times.append(time.perf_counter() - ts)
+    t_swap = float(np.median(swapped_times))
+    recompiled = swap_fn._cache_size() - cache_before
 
     swap_overhead_frac = max(0.0, (t_swap - t_steady) / max(t_steady, 1e-6))
     if verbose:
         print(
             f"[Phase1:Bench] num_envs={num_envs} T={t_steps} "
-            f"rollout_sps={rollout_sps:,.1f} swap_steady={t_steady*1e3:.1f}ms "
-            f"swap_new_pytree={t_swap*1e3:.1f}ms overhead={swap_overhead_frac*100:.2f}%",
+            f"rollout_sps={rollout_sps:,.1f} swap_steady={t_steady * 1e3:.1f}ms "
+            f"swap_new_pytree={t_swap * 1e3:.1f}ms overhead={swap_overhead_frac * 100:.2f}%",
             flush=True,
         )
     return {
@@ -783,4 +877,5 @@ def benchmark_rollout_and_opponent_swap(
         "swap_steady_sec": t_steady,
         "swap_pytree_sec": t_swap,
         "swap_overhead_frac": float(swap_overhead_frac),
+        "swap_recompiles": float(recompiled),
     }

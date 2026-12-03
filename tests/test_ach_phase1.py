@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import pickle
+from dataclasses import replace
 from pathlib import Path
 
 import jax
@@ -30,7 +32,6 @@ from ach.phase1_macro_phi import (
     init_macro_phi_params,
     load_macro_phi,
     measure_macro_phi_permutation_error,
-    save_macro_phi,
     train_macro_phi_from_shards,
 )
 from ach.phase1_notebook import Phase1RunConfig, show_phase1_report
@@ -104,6 +105,7 @@ def test_macro_phi_train_and_save_roundtrip(tmp_path: Path):
         opening_min_rem_wall=0,
         max_train_samples=200,
         max_val_samples=100,
+        allow_legacy_shards=True,
     )
     out_p = tmp_path / "macro_phi.pkl"
     params, metrics = train_macro_phi_from_shards(tr, va, cfg=mp_cfg, out_path=out_p, verbose=False)
@@ -321,8 +323,10 @@ def test_duplicate_wall_pool_and_tiny_eval(tmp_path: Path):
     )
     assert metrics["dup_num_walls"] == 2.0
     assert metrics["dup_total_games"] == 8.0
-    assert 1.0 <= metrics["dup_avg_rank"] <= 4.0
-    assert np.isfinite(metrics["dup_se_dup"])
+    assert metrics["dup_timed_out_games"] == 8
+    assert metrics["dup_valid"] == 0
+    assert np.isnan(metrics["dup_pt_mean"])
+    assert np.isnan(metrics["dup_se_dup"])
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +384,10 @@ def test_phase1_end_to_end_tiny_and_resume(tmp_path: Path):
     )
     assert res.ready_bundle_path.is_file()
     assert res.manifest_path.is_file()
-    assert (out_dir / "ema_params.msgpack").is_file()
+    assert (out_dir / "candidate_params.msgpack").is_file()
+    assert not (out_dir / "ema_params.msgpack").exists()
+    assert not (out_dir / "phase1_ready.pkl").exists()
+    assert res.gate_report["gate_passed"] is False
     assert (out_dir / "macro_phi.pkl").is_file()
     assert (out_dir / "phase1_checkpoint.pkl").is_file()
     assert res.metrics["policy_max_drift"] == 0.0
@@ -389,9 +396,17 @@ def test_phase1_end_to_end_tiny_and_resume(tmp_path: Path):
     assert len(res.history) == p1_cfg.warmup.num_updates
 
     # Reload phase1_ready.pkl
-    ready = load_phase1_ready_bundle(res.ready_bundle_path)
-    assert ready["format_version"] == 1
+    with pytest.raises(ValueError, match="validated"):
+        load_phase1_ready_bundle(res.ready_bundle_path)
+    with res.ready_bundle_path.open("rb") as f:
+        ready = pickle.load(f)
+    assert ready["format_version"] == 2
     assert abs(ready["phase0_optimal_temperature"] - 0.96) < 1e-6
+
+    with (out_dir / "phase1_checkpoint.pkl").open("rb") as f:
+        checkpoint = pickle.load(f)
+    assert checkpoint["format_version"] == 2
+    assert {"env_state", "rollout_rng", "train_rng", "signature"} <= checkpoint.keys()
 
     # Resume when already at num_updates should reuse macro_phi & checkpoint without error
     res2 = train_phase1(
@@ -406,6 +421,31 @@ def test_phase1_end_to_end_tiny_and_resume(tmp_path: Path):
     )
     assert len(res2.history) == p1_cfg.warmup.num_updates
     assert res2.metrics["policy_max_drift"] == 0.0
+
+    # Interrupt after the first update without changing the optimizer schedule;
+    # resumed parameters and stochastic environment must match uninterrupted.
+    split_dir = tmp_path / "split_run"
+    train_phase1(
+        loaded_p0,
+        tr_shards,
+        va_shards,
+        split_dir,
+        cfg=p1_cfg,
+        run_dup_eval=False,
+        resume=False,
+        verbose=False,
+        stop_after_updates=1,
+    )
+    resumed = train_phase1(loaded_p0, [], [], split_dir, cfg=p1_cfg, run_dup_eval=False, resume=True, verbose=False)
+    for expected, actual in zip(jax.tree_util.tree_leaves(res.params), jax.tree_util.tree_leaves(resumed.params)):
+        np.testing.assert_array_equal(expected, actual)
+    with (split_dir / "phase1_checkpoint.pkl").open("rb") as f:
+        split_checkpoint = pickle.load(f)
+    for name in ("env_state", "rollout_rng", "train_rng", "opt_state"):
+        for expected, actual in zip(
+            jax.tree_util.tree_leaves(checkpoint[name]), jax.tree_util.tree_leaves(split_checkpoint[name])
+        ):
+            np.testing.assert_array_equal(expected, actual)
 
     # Notebook report renderer works cleanly
     nb_cfg = Phase1RunConfig(
@@ -444,6 +484,46 @@ def test_phase1_pass_gate_logic_and_notebook_structure():
         "gae_win_corr": 0.18,
         "gae_deal_in_corr": -0.22,
     }
+    perfect.update(
+        {
+            "production_run": 1,
+            "phase0_gate_passed": 1,
+            "parity_real_replay": 1,
+            "parity_games_checked": 100,
+            "parity_steps_checked": 50000,
+            "parity_private_exact": 1,
+            "swap_recompiles": 0,
+            "rollout_num_envs": 64,
+            "dup_valid": 1,
+            "dup_num_walls": 128,
+            "dup_finished_games": 512,
+            "dup_timed_out_games": 0,
+            "dup_truncated_games": 0,
+            "dup_wall_mismatches": 0,
+            "dup_coupled_pt_abs": 0,
+            "dup_coupled_rank_err": 0,
+            "dup_null_z": 0.2,
+            "macro_phi_source_backed": 1,
+            "macro_phi_south4_samples": 1000,
+            "macro_online_residual": 0.01,
+            "rb_brier_regression": 0.001,
+            "val_completed_hanchans": 128,
+            "val_timed_out_games": 0,
+            "val_truncated_games": 0,
+            "val_south4_steps": 10000,
+            "val_student_south4_ce": 0.65,
+            "val_teacher_rank_ce": 1.10,
+            "val_teacher_rank_r2": 0.3,
+            "val_student_rank_r2": 0.25,
+            "val_student_ece": 0.01,
+            "student_ce_improvement": 0.02,
+            "student_ce_improvement_ci_low": 0.005,
+            "teacher_ce_improvement": 0.02,
+            "critic_max_delta": 0.001,
+            "gae_num_win_steps": 1000,
+            "gae_num_deal_in_steps": 600,
+        }
+    )
     rep = check_phase1_pass_gates(perfect, gate_cfg)
     assert rep["gate_passed"] is True
     assert rep["failed_checks"] == []
@@ -453,6 +533,22 @@ def test_phase1_pass_gate_logic_and_notebook_structure():
     rep_bad = check_phase1_pass_gates(broken, gate_cfg)
     assert rep_bad["gate_passed"] is False
     assert "policy_max_drift" in rep_bad["failed_checks"]
+
+    for changes in (
+        {"dup_num_walls": 1, "dup_finished_games": 4},
+        {"dup_timed_out_games": 512},
+        {"dup_wall_mismatches": 1},
+        {"parity_real_replay": 0},
+        {"parity_private_exact": 0},
+        {"val_completed_hanchans": 1},
+        {"val_teacher_rank_r2": -100},
+        {"student_ce_improvement": -0.01},
+        {"student_ce_improvement_ci_low": -0.01},
+    ):
+        assert not check_phase1_pass_gates(dict(perfect, **changes), gate_cfg)["gate_passed"]
+    assert check_phase1_pass_gates(dict(perfect, dup_se_dup=0.01), gate_cfg)["gate_passed"]
+    assert not check_phase1_pass_gates(perfect, Phase1Config.tiny().gate)["gate_passed"]
+    assert not check_phase1_pass_gates({}, gate_cfg)["gate_passed"]
 
     # Validate Colab notebook JSON & thin in-kernel flow
     nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "ach_phase1_colab.ipynb"
@@ -466,3 +562,152 @@ def test_phase1_pass_gate_logic_and_notebook_structure():
     assert "plot_phase1_history" in code_src
     # Confirm notebook does NOT invoke training via subprocess!
     assert "run_phase1" not in code_src
+
+
+def test_macro_phi_preserves_dealer_opportunities_and_tie_order():
+    from ach.phase1_macro_phi import encode_macro_features_from_table
+
+    iw = jnp.arange(4)
+    x = encode_macro_features_from_table(jnp.array([300, 250, 200, 250]), 5, 0, 0, 1, iw)
+    y = encode_macro_features_from_table(jnp.array([300, 250, 250, 200]), 5, 0, 0, 1, iw)
+    assert not np.array_equal(x[0], y[0])
+    tied = encode_macro_features_from_table(jnp.full(4, 250), 0, 0, 0, 0, iw)
+    assert len(np.unique(np.asarray(tied), axis=0)) == 4
+
+
+def test_duplicate_long_hanchan_keys_do_not_repeat():
+    from ach.phase1_duplicate_eval import duplicate_round_keys, generate_duplicate_wall_pool
+
+    pool = generate_duplicate_wall_pool(1, 2)
+    roots = jnp.repeat(pool["wall_init_keys"], 4, axis=0)
+    keys = jnp.repeat(pool["kyoku_keys"], 4, axis=0)
+    for idx in (0, 1, 2, 24, 100):
+        result = duplicate_round_keys(roots, keys, jnp.full(4, idx))
+        np.testing.assert_array_equal(result, np.repeat(np.asarray(result[:1]), 4, axis=0))
+    a = duplicate_round_keys(roots, keys, jnp.full(4, 2))
+    b = duplicate_round_keys(roots, keys, jnp.full(4, 3))
+    assert not np.array_equal(a, b)
+    assert pool["wall_decks"].shape == (1, 2, 136)
+
+
+def test_phase1_invalid_configuration_rejected():
+    with pytest.raises(ValueError, match="temperature"):
+        replace(Phase1Config(), rollout=replace(Phase1Config().rollout, temperature=0.0))
+    with pytest.raises(ValueError, match="weights"):
+        replace(Phase1Config(), warmup=replace(Phase1Config().warmup, alpha_rb_east=1.1))
+
+
+def test_ready_loader_rejects_failed_or_modified_evidence(tmp_path):
+    from dataclasses import asdict
+
+    from ach.phase1_trainer import _params_digest
+
+    payload = {"format_version": 2, "gate_passed": False}
+    path = tmp_path / "ready.pkl"
+    path.write_bytes(pickle.dumps(payload))
+    with pytest.raises(ValueError, match="validated"):
+        load_phase1_ready_bundle(path)
+    payload.update(
+        gate_passed=True,
+        params={"x": np.ones(1)},
+        metrics={},
+        phase1_config=asdict(Phase1Config()),
+        params_digest=_params_digest({"x": np.zeros(1)}),
+    )
+    path.write_bytes(pickle.dumps(payload))
+    with pytest.raises(ValueError, match="evidence"):
+        load_phase1_ready_bundle(path)
+
+
+def test_duplicate_complete_coupled_games_and_overflow(tmp_path):
+    cfg = replace(
+        Phase1Config.tiny().dup_eval,
+        num_walls=1,
+        chunk_walls=1,
+        max_kyokus_per_wall=2,
+        max_steps_per_game=6000,
+        common_play_keys=True,
+    )
+    model_cfg = Phase0Config.tiny().model
+    params = init_sovereign_next_params(jax.random.PRNGKey(0), model_cfg)
+    metrics = evaluate_duplicate_128x4(
+        model_cfg, params, params, cfg, wall_pool_path=tmp_path / "walls.npz", verbose=False
+    )
+    assert metrics["dup_valid"] == 1
+    assert metrics["dup_finished_games"] == 4
+    assert metrics["dup_wall_mismatches"] == 0
+    assert metrics["dup_timed_out_games"] == 0
+    assert metrics["dup_overflow_rounds"] > 0
+    assert metrics["dup_pt_mean"] == 0
+    assert metrics["dup_avg_rank"] == 2.5
+
+
+def test_rollout_bootstraps_all_seats_without_macro_tail():
+    from ach.phase1_rollout import build_phase1_selfplay_rollout_fn
+
+    cfg = Phase1Config.tiny()
+    model_cfg = Phase0Config.tiny().model
+    params = init_sovereign_next_params(jax.random.PRNGKey(5), model_cfg)
+    macro_a = init_macro_phi_params(jax.random.PRNGKey(6), cfg.macro_phi)
+    macro_b = init_macro_phi_params(jax.random.PRNGKey(7), cfg.macro_phi)
+    env = mahjax.make("red_4p", round_mode="half", observe_type="dict", round_end="auto", auto_skip_forced=True)
+    states = jax.jit(jax.vmap(env.init))(jax.random.split(jax.random.PRNGKey(8), 4))
+    rollout = build_phase1_selfplay_rollout_fn(model_cfg, cfg.rollout, cfg.macro_phi)
+    _, _, a = rollout(states, jax.random.PRNGKey(9), params, macro_a)
+    _, _, b = rollout(states, jax.random.PRNGKey(9), params, macro_b)
+    assert bool(a["bootstrap_valid"])
+    for head in ("teacher", "student"):
+        np.testing.assert_array_equal(a[f"last_{head}_prob_all"], b[f"last_{head}_prob_all"])
+        np.testing.assert_allclose(np.asarray(a[f"last_{head}_prob_all"]).sum(axis=-1), 1, atol=1e-6)
+    assert a["last_teacher_prob_all"].shape == (4, 4, 4)
+    # The trajectory-capable opponent API uses dynamic PyTrees and retains logp.
+    mixed = build_phase1_selfplay_rollout_fn(model_cfg, cfg.rollout, cfg.macro_phi, with_opponents=True)
+    _, _, c = mixed(states, jax.random.PRNGKey(9), params, macro_a, params, jnp.arange(4))
+    np.testing.assert_array_equal(a["action"], c["action"])
+    cache_size = mixed._cache_size()
+    altered = jax.tree_util.tree_map(lambda x: x * jnp.float32(0.999), params)
+    _, _, changed = mixed(states, jax.random.PRNGKey(9), params, macro_a, altered, jnp.arange(4))
+    jax.block_until_ready(changed["logp"])
+    assert mixed._cache_size() == cache_size
+
+
+def test_full_validation_holds_completed_lanes():
+    from ach import phase1_trainer as trainer
+
+    cfg = Phase1Config.tiny()
+    cfg = replace(cfg, warmup=replace(cfg.warmup, val_num_games=4, val_max_steps=4096, val_rollout_steps=256))
+    model_cfg = Phase0Config.tiny().model
+    params = init_sovereign_next_params(jax.random.PRNGKey(10), model_cfg)
+    macro = init_macro_phi_params(jax.random.PRNGKey(11), cfg.macro_phi)
+    rollout = trainer.collect_complete_validation(model_cfg, params, macro, cfg.macro_phi, cfg)
+    assert rollout["timed_out_games"] == 0
+    assert np.all(np.asarray(rollout["done_hanchan"]).sum(axis=0) == 1)
+    assert not np.any(rollout["truncated"])
+    rank, completed = trainer._propagate_online_final_ranks_4seat(
+        rollout["current_player"], rollout["final_rank_all_oh"], rollout["done_hanchan"]
+    )
+    assert np.all(completed[rollout["valid_step"]])
+    assert np.all((rank[rollout["valid_step"]] >= 0) & (rank[rollout["valid_step"]] < 4))
+    metrics = trainer.compare_critic_validation(rollout, rollout, macro, cfg.macro_phi)
+    assert metrics["student_ce_improvement"] == 0
+    assert metrics["teacher_ce_improvement"] == 0
+
+
+def test_sparse_gae_skips_forced_values_but_keeps_terminal_reward():
+    # Seat 0 chooses at t=0, then takes a forced move at t=1 when the
+    # hanchan ends. The forced-state estimate must not affect t=0's GAE.
+    cp = jnp.array([[0], [0]], jnp.int32)
+    final = jnp.zeros((2, 1, 4, 4)).at[1, 0].set(jnp.eye(4))
+    done = jnp.array([[False], [True]])
+    values = jnp.array([[0.2], [99.0]])
+    mask = jnp.array([[True], [False]])
+    adv, _ = compute_4seat_sparse_gae(values, cp, final, done, jnp.zeros((1, 4)), gae_lambda=0.96, decision_mask=mask)
+    np.testing.assert_allclose(adv[0, 0], 0.8, atol=1e-6)
+
+
+def test_frozen_drift_rejects_nonfinite_and_bit_changes():
+    params = {"params": {"policy": {"x": np.array([0.0], np.float32)}}}
+    negative_zero = {"params": {"policy": {"x": np.array([-0.0], np.float32)}}}
+    assert measure_frozen_param_drift(params, negative_zero)["policy_max_drift"] > 0
+    bad = {"params": {"policy": {"x": np.array([np.nan], np.float32)}}}
+    assert measure_frozen_param_drift(params, bad)["policy_max_drift"] == float("inf")

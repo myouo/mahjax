@@ -154,9 +154,7 @@ def test_replayer_matches_reference_features(seedless_game: Tuple[Any, ...]) -> 
         assert np.allclose(got, want, atol=2e-3, rtol=0.0), k
 
 
-def test_tenhou_shard_writer_roundtrip(
-    seedless_game: Tuple[Any, ...], tmp_path: Path
-) -> None:
+def test_tenhou_shard_writer_roundtrip(seedless_game: Tuple[Any, ...], tmp_path: Path) -> None:
     events, ref, actions, _ = seedless_game
     game_dir = tmp_path / "tenhou-houou-2024"
     game_dir.mkdir()
@@ -266,7 +264,7 @@ def test_year_selection_newest_first_and_balanced(tmp_path: Path) -> None:
     train, val = split_tenhou_refs(newest, 0.95)
     assert len(train) + len(val) == 30
     assert len(train) == int(round(30 * 0.95))
-    assert val == newest[-len(val):]
+    assert val == newest[-len(val) :]
 
     # Crossing a year boundary takes the tail of the next-oldest year.
     crossed = select_tenhou_refs(members, max_games=150, data_dir=tmp_path)
@@ -330,3 +328,39 @@ def test_non_oom_errors_are_not_retried() -> None:
     with pytest.raises(ValueError, match="bad shard"):
         _build_split_with_oom_retry("train", build, round_batch_size=64, verbose=False)
     assert calls == [64]
+
+
+def test_phase1_source_parity_checks_private_tensors_and_openings(seedless_game, tmp_path):
+    from ach.phase1_data import build_macro_source_dataset, run_source_shard_parity
+
+    events, _, _, _ = seedless_game
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    member = "2024010100gm-test.mjai.json"
+    (raw / member).write_text("\n".join(json.dumps(e) for e in events))
+    ref = TenhouRef(raw, member, 2024, 0, 42)
+    summary = build_phase0_shards_from_tenhou_refs(
+        [ref],
+        tmp_path / "shards",
+        split="val",
+        round_batch_size=1,
+        max_steps_per_round=200,
+        shard_size=10000,
+        resume=False,
+        verbose=False,
+    )
+    shards = [Path(p) for p in summary["shards_written"]]
+    report = run_source_shard_parity(shards, [ref], num_games=1)
+    assert report["parity_real_replay"] == 1
+    assert report["parity_private_exact"] == 1
+    assert report["parity_max_abs_err"] == 0
+    macro = build_macro_source_dataset([ref], 10000, 0)
+    assert macro["features"].shape == (4, 12)
+    np.testing.assert_array_equal(np.sort(macro["final_rank"]), np.arange(4))
+    with pytest.raises(ValueError, match="100 complete"):
+        run_source_shard_parity(shards, [ref], num_games=100)
+    arrays = load_shard(shards[0])
+    arrays["priv_live_wall"][0, 0, 0] ^= np.uint8(1)
+    np.savez(shards[0], **arrays)
+    with pytest.raises(ValueError, match="priv_live_wall"):
+        run_source_shard_parity(shards, [ref], num_games=1)

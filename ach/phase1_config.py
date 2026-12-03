@@ -37,6 +37,8 @@ class MacroPhiConfig:
     max_train_samples: int = 1_500_000
     max_val_samples: int = 200_000
     seed: int = 42
+    feature_version: int = 2
+    allow_legacy_shards: bool = False  # Synthetic smoke tests only; never production.
 
 
 @dataclass(frozen=True)
@@ -45,12 +47,13 @@ class RolloutConfig:
 
     num_envs: int = 64  # Fits comfortably in 15.75 GB HBM; auto-halves on compile OOM
     rollout_steps: int = 256  # T = 256 steps per lax.scan; all 4 seats collected on-policy
-    chunks_per_update: int = 2  # 2 * 64 * 256 = 32,768 active decisions/update (~131k w/ 4-seat density)
+    chunks_per_update: int = 4  # 4 * 64 * 256 = 65,536 transitions; NEVER multiply by four again.
     temperature: float = 1.0  # Strictly stochastic sampling (T=1.0), NEVER greedy argmax
     auto_skip_forced: bool = True  # Skip trivial 1-legal-action steps inside env.step
     reset_mode: Literal["gated", "select"] = "gated"
-    stagger_envs: bool = True  # Desync initial hanchans across East-1..South-4
+    stagger_envs: bool = False  # Training starts from BC-only states; no rule-based stagger.
     seed: int = 42
+    bootstrap_max_steps: int = 512
 
 
 @dataclass(frozen=True)
@@ -62,18 +65,19 @@ class DuplicateEvalConfig:
     max_steps_per_game: int = 2400
     chunk_walls: int = 16  # 16 * 4 = 64 lanes per launch; auto-halves on TPU compile OOM
     temperature: float = 1.0
-    greedy: bool = False  # Stochastic self-check yields theoretical SE_dup in [2.8, 4.5] pt
+    greedy: bool = False  # Independent stochastic rotations have an empirically measured SE.
     rank_points: Tuple[float, float, float, float] = TENHOU_PHOENIX_7D_POINTS
     bootstrap_samples: int = 10_000
     wall_pool_seed: int = 20260401
     play_seed: int = 42
+    common_play_keys: bool = False  # Exact coupled self-check uses True; comparison uses independent rotations.
 
 
 @dataclass(frozen=True)
 class WarmupTrainConfig:
     """Frozen-backbone Dual Critic warmup hyperparameters (Section 4 of ach_arch_phase1.md)."""
 
-    num_updates: int = 80  # Doc: 60..100 updates (~5-10 min on Colab TPU v5e-1)
+    num_updates: int = 80  # Initial budget; runtime and convergence must be measured.
     num_minibatches: int = 16
     update_epochs: int = 2
     learning_rate: float = 3e-4
@@ -98,6 +102,10 @@ class WarmupTrainConfig:
     gae_rank_points: Tuple[float, float, float, float] = NORMALIZED_7D_POINTS
     # Validation rollout & logging
     val_rollout_steps: int = 512
+    val_num_games: int = 128
+    val_max_steps: int = 6000  # Safety limit: reaching it invalidates the entire validation.
+    val_seed: int = 20261203
+    validate_every: int = 20
     log_every: int = 10
     checkpoint_every: int = 20
     seed: int = 42
@@ -109,12 +117,14 @@ class Phase1GateConfig:
 
     # 1. Infrastructure & throughput
     max_parity_abs_err: float = 1e-5
+    min_parity_games: int = 100
+    min_dup_walls: int = 128
     min_rollout_sps: float = 3500.0
     max_swap_overhead_frac: float = 0.05
     # 2. 128 x 4 duplicate eval self-check (Phase0-BC vs 3x Phase0-BC)
     max_dup_pt_abs_bias: float = 1.5
     dup_avg_rank_range: Tuple[float, float] = (2.47, 2.53)
-    dup_se_range: Tuple[float, float] = (2.8, 4.5)
+    dup_se_range: Tuple[float, float] = (0.0, 4.5)  # Smaller SE is better; never reject improved precision.
     max_dup_eval_sec: float = 90.0
     # 3. Frozen offline macro potential p_Phi(M)
     macro_phi_ce_range: Tuple[float, float] = (0.95, 1.08)
@@ -123,7 +133,17 @@ class Phase1GateConfig:
     max_macro_phi_perm_err: float = 1e-3
     # 4. Dual Critic online warmup accuracy
     max_student_rank_ce: float = 1.20
-    max_student_mean_bias: float = 2.0  # |E[V_pub] - C/4| in Tenhou pt scale
+    max_teacher_rank_ce: float = 1.20
+    max_student_south4_ce: float = 0.85
+    min_teacher_rank_r2: float = 0.10
+    min_student_rank_r2: float = 0.10
+    min_val_hanchans: int = 128
+    min_val_south4_steps: int = 512
+    min_student_ce_improvement: float = 0.001
+    max_student_ece: float = 0.025
+    max_macro_online_residual: float = 0.04
+    max_rb_brier_regression: float = 0.005
+    max_student_mean_bias: float = 2.0  # |E[V_pub - actual_return]| on the same decisions, in pt.
     student_cal_slope_range: Tuple[float, float] = (0.85, 1.15)
     max_policy_drift: float = 0.0  # Strictly zero-bit policy drift
     # 5. Empty-run sparse-reward GAE probe (gamma=1.0, normalized w_pt=[1, 0.5, 0, -1.5])
@@ -131,6 +151,7 @@ class Phase1GateConfig:
     gae_adv_std_range: Tuple[float, float] = (0.15, 0.35)
     # Optional switches for CPU smoke / CI runs
     enforce_tpu_speed_gates: bool = True
+    production: bool = True
 
 
 @dataclass(frozen=True)
@@ -144,6 +165,47 @@ class Phase1Config:
     warmup: WarmupTrainConfig = field(default_factory=WarmupTrainConfig)
     gate: Phase1GateConfig = field(default_factory=Phase1GateConfig)
 
+    def __post_init__(self) -> None:
+        if self.rollout.temperature != 1.0 or self.warmup.gae_gamma != 1.0:
+            raise ValueError("Phase 1 requires stochastic temperature=1 and sparse-reward gamma=1")
+        if not 0.0 <= self.warmup.lambda_v <= 1.0 or not 0.0 <= self.warmup.gae_lambda <= 1.0:
+            raise ValueError("lambda must lie in [0, 1]")
+        if any(
+            not 0.0 <= a <= 1.0
+            for a in (self.warmup.alpha_rb_east, self.warmup.alpha_rb_south13, self.warmup.alpha_rb_south4)
+        ):
+            raise ValueError("Rao-Blackwell weights must lie in [0, 1]")
+        if (
+            min(
+                self.rollout.num_envs,
+                self.rollout.rollout_steps,
+                self.rollout.chunks_per_update,
+                self.rollout.bootstrap_max_steps,
+                self.warmup.num_updates,
+                self.warmup.val_num_games,
+                self.warmup.val_max_steps,
+                self.warmup.val_rollout_steps,
+                self.warmup.num_minibatches,
+                self.warmup.update_epochs,
+                self.dup_eval.num_walls,
+                self.dup_eval.max_kyokus_per_wall,
+            )
+            <= 0
+        ):
+            raise ValueError("Phase 1 dimensions and training budget must be positive")
+        if self.gate.production and self.macro_phi.allow_legacy_shards:
+            raise ValueError("Production Phase 1 cannot use legacy decision-shard macro data")
+        if self.rollout.stagger_envs:
+            raise ValueError("Phase 1 cannot initialize training with rule-based stagger trajectories")
+        if self.gate.production and (
+            self.dup_eval.greedy or self.dup_eval.temperature != 1.0 or self.dup_eval.common_play_keys
+        ):
+            raise ValueError(
+                "Production evaluation requires independent stochastic rotations; coupling is a separate self-check"
+            )
+        if self.macro_phi.feature_dim != 12 or self.macro_phi.feature_version != 2:
+            raise ValueError("Phase 1 requires MacroPhi feature version 2 with 12 inputs")
+
     @classmethod
     def tiny(cls) -> "Phase1Config":
         """Lightweight preset for CPU unit tests and fast end-to-end smoke checks."""
@@ -156,6 +218,7 @@ class Phase1Config:
                 opening_min_rem_wall=0,
                 max_train_samples=500,
                 max_val_samples=200,
+                allow_legacy_shards=True,
             ),
             rollout=RolloutConfig(
                 num_envs=4,
@@ -176,10 +239,14 @@ class Phase1Config:
                 update_epochs=1,
                 warmup_updates=1,
                 val_rollout_steps=16,
+                val_num_games=4,
+                val_max_steps=16,
+                validate_every=0,
                 log_every=1,
                 checkpoint_every=1,
             ),
             gate=Phase1GateConfig(
                 enforce_tpu_speed_gates=False,
+                production=False,
             ),
         )

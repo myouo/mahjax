@@ -17,13 +17,14 @@ Architecture & guarantees (`docs/ach_arch_phase1.md` Sections 4 & 5):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pickle
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -36,14 +37,17 @@ from ach.features import encode_full_phase0_step, encode_public_obs
 from ach.interfaces import Phase0Bundle
 from ach.model import SovereignNextNet
 from ach.phase1_config import Phase1Config, Phase1GateConfig, WarmupTrainConfig
+from ach.phase1_data import prepare_phase1_source_inputs
 from ach.phase1_duplicate_eval import (
     build_or_load_duplicate_wall_pool,
     evaluate_duplicate_128x4,
 )
 from ach.phase1_macro_phi import (
+    compute_multiclass_ece,
     encode_macro_features_from_shard_np,
     encode_macro_features_from_state,
     load_macro_phi,
+    predict_macro_phi_probs,
     train_macro_phi_from_shards,
 )
 from ach.phase1_rollout import (
@@ -59,7 +63,7 @@ from mahjong_rl.features.obs_2d import clean_auto_reset_state
 from mahjong_rl.models.precision import assert_fp32_params
 from mahjong_rl.trainers.checkpoint import save_params
 
-PHASE1_BUNDLE_FORMAT_VERSION = 1
+PHASE1_BUNDLE_FORMAT_VERSION = 2
 
 # Exact top-level Flax submodule keys inside `params["params"]` allowed to update in Phase 1.
 # LayerNorm_0..4 belong to fusion/policy/belief and stay strictly frozen;
@@ -95,6 +99,8 @@ def classify_phase1_param_labels(params: Any) -> Any:
 
 def measure_frozen_param_drift(ref_params: Any, cur_params: Any) -> Dict[str, float]:
     """Verify strictly zero-bit drift on all frozen leaves and non-zero movement on critic leaves."""
+    if jax.tree_util.tree_structure(ref_params) != jax.tree_util.tree_structure(cur_params):
+        raise ValueError("Frozen parameter tree structure changed")
     labels = classify_phase1_param_labels(ref_params)
     ref_leaves = jax.tree_util.tree_leaves(jax.device_get(ref_params))
     cur_leaves = jax.tree_util.tree_leaves(jax.device_get(cur_params))
@@ -105,8 +111,14 @@ def measure_frozen_param_drift(ref_params: Any, cur_params: Any) -> Dict[str, fl
     frozen_count = 0
     critic_count = 0
     for r, c, lbl in zip(ref_leaves, cur_leaves, lbl_leaves):
-        diff = float(np.max(np.abs(np.asarray(r, dtype=np.float32) - np.asarray(c, dtype=np.float32))))
+        r, c = np.asarray(r), np.asarray(c)
+        if r.shape != c.shape or r.dtype != c.dtype:
+            raise ValueError("Frozen parameter shape or dtype changed")
+        finite = np.all(np.isfinite(r)) and np.all(np.isfinite(c))
+        diff = float(np.max(np.abs(r - c))) if finite else float("inf")
         if lbl == "frozen":
+            if r.tobytes() != c.tobytes():
+                diff = max(diff, float(np.finfo(np.float32).tiny))
             frozen_max = max(frozen_max, diff)
             frozen_count += int(np.asarray(r).size)
         else:
@@ -167,9 +179,10 @@ def build_phase1_optimizer(
 
 def compute_phase1_critic_loss(
     out: Dict[str, jnp.ndarray],
-    p_target: jnp.ndarray,            # [B, 4] Simplex TD(lambda) targets
-    opp_tenpai: jnp.ndarray,          # [B, 3] binary auxiliary target for Teacher PrivObsEncoder
+    p_target: jnp.ndarray,  # [B, 4] Simplex TD(lambda) targets
+    opp_tenpai: jnp.ndarray,  # [B, 3] binary auxiliary target for Teacher PrivObsEncoder
     cfg: WarmupTrainConfig,
+    sample_weight: jnp.ndarray | None = None,
 ) -> Tuple[jnp.ndarray, Dict[str, jnp.ndarray]]:
     """Phase 1 Dual Critic loss in strictly fp32 (`docs/ach_arch_phase1.md` Section 4.3).
 
@@ -184,15 +197,20 @@ def compute_phase1_critic_loss(
     stu_log_p = jax.nn.log_softmax(stu_logits, axis=-1)
     tea_prob_sg = jax.lax.stop_gradient(jax.nn.softmax(tea_logits, axis=-1))
 
-    teacher_ce = -jnp.mean(jnp.sum(targ * tea_log_p, axis=-1))
-    student_target_ce = -jnp.mean(jnp.sum(targ * stu_log_p, axis=-1))
-    student_distill_ce = -jnp.mean(jnp.sum(tea_prob_sg * stu_log_p, axis=-1))
+    weights = jnp.ones(targ.shape[0], jnp.float32) if sample_weight is None else sample_weight.astype(jnp.float32)
+
+    def mean(x):
+        return jnp.sum(x * weights) / jnp.maximum(jnp.sum(weights), 1.0)
+
+    teacher_ce = -mean(jnp.sum(targ * tea_log_p, axis=-1))
+    student_target_ce = -mean(jnp.sum(targ * stu_log_p, axis=-1))
+    student_distill_ce = -mean(jnp.sum(tea_prob_sg * stu_log_p, axis=-1))
 
     tenpai_loss = jnp.float32(0.0)
     if "teacher_tenpai_logits" in out and float(cfg.teacher_tenpai_aux_weight) > 0.0:
         tenpai_logits = out["teacher_tenpai_logits"].astype(jnp.float32)
-        tenpai_loss = jnp.mean(
-            optax.sigmoid_binary_cross_entropy(tenpai_logits, opp_tenpai.astype(jnp.float32))
+        tenpai_loss = mean(
+            jnp.mean(optax.sigmoid_binary_cross_entropy(tenpai_logits, opp_tenpai.astype(jnp.float32)), axis=-1)
         )
 
     total = (
@@ -282,11 +300,14 @@ def run_phase1_feature_parity_check(
     masks_exact = ev_exact and em_exact and lm_exact
     if verbose:
         print(
-            f"[Phase1:Parity] steps={num_envs*num_steps} spatial_err={sp_max_err:.2e} "
+            f"[Phase1:Parity] steps={num_envs * num_steps} spatial_err={sp_max_err:.2e} "
             f"macro_err={macro_err:.2e} masks_exact={masks_exact}",
             flush=True,
         )
     return {
+        "parity_real_replay": 0.0,
+        "parity_games_checked": 0.0,
+        "parity_private_exact": 0.0,
         "parity_steps_checked": float(num_envs * num_steps),
         "parity_spatial_err": sp_max_err,
         "parity_macro_err": macro_err,
@@ -296,9 +317,9 @@ def run_phase1_feature_parity_check(
 
 
 def _propagate_online_final_ranks_4seat(
-    current_player: np.ndarray,      # [T, E] int
-    final_rank_all_oh: np.ndarray,   # [T, E, 4, 4] uint8
-    done_hanchan: np.ndarray,        # [T, E] bool
+    current_player: np.ndarray,  # [T, E] int
+    final_rank_all_oh: np.ndarray,  # [T, E, 4, 4] uint8
+    done_hanchan: np.ndarray,  # [T, E] bool
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Propagate true terminal `final_rank` backwards to every decision in completed hanchans.
 
@@ -357,6 +378,9 @@ def evaluate_online_dual_critic_and_gae(
     round_num = np.asarray(jax.device_get(val_rollout["round_num"]), dtype=np.int32)
 
     actor_rank, completed = _propagate_online_final_ranks_4seat(cp, fr_all_oh, done_han)
+    valid = np.asarray(jax.device_get(val_rollout.get("valid_step", jnp.ones_like(val_rollout["done_hanchan"]))), bool)
+    valid &= np.asarray(jax.device_get(val_rollout.get("nontrivial", jnp.ones_like(val_rollout["done_hanchan"]))), bool)
+    completed &= valid
     n_completed = int(np.sum(completed))
 
     if n_completed > 0:
@@ -371,7 +395,7 @@ def evaluate_online_dual_critic_and_gae(
         val_stu_ce = float(np.mean(stu_ce_vec))
         val_tea_ce = float(np.mean(tea_ce_vec))
         s4_mask = rn_c >= 7
-        val_stu_s4_ce = float(np.mean(stu_ce_vec[s4_mask])) if np.any(s4_mask) else val_stu_ce
+        val_stu_s4_ce = float(np.mean(stu_ce_vec[s4_mask])) if np.any(s4_mask) else float("nan")
 
         rank_vals = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
         true_rank_f = r_true.astype(np.float64) + 1.0
@@ -381,10 +405,11 @@ def evaluate_online_dual_critic_and_gae(
         tea_r2 = _r2_score_np(true_rank_f, pred_rank_tea)
 
         w_pt_7d = np.asarray(rank_points, dtype=np.float64)
-        c_over_4 = float(np.mean(w_pt_7d))  # 0.0 for (90, 45, 0, -135)
         pred_v_pub = stu_c @ w_pt_7d
         true_v_pt = w_pt_7d[r_true]
-        mean_bias = abs(float(np.mean(pred_v_pub)) - c_over_4)
+        # Decision sampling weights seats differently; calibrate against the
+        # empirical return on the SAME decisions, rather than assuming C/4.
+        mean_bias = abs(float(np.mean(pred_v_pub - true_v_pt)))
         var_pred = float(np.var(pred_v_pub))
         if var_pred > 1e-8:
             cov_xy = float(np.mean((pred_v_pub - np.mean(pred_v_pub)) * (true_v_pt - np.mean(true_v_pt))))
@@ -405,9 +430,7 @@ def evaluate_online_dual_critic_and_gae(
     logits_ref = jax.device_get(
         model.apply(ref_params, spatial_obs=sp0, event_tokens=ev0, event_mask=em0)["policy_logits"]
     )
-    logits_cur = jax.device_get(
-        model.apply(params, spatial_obs=sp0, event_tokens=ev0, event_mask=em0)["policy_logits"]
-    )
+    logits_cur = jax.device_get(model.apply(params, spatial_obs=sp0, event_tokens=ev0, event_mask=em0)["policy_logits"])
     policy_logit_drift = float(
         np.max(np.abs(np.asarray(logits_ref, dtype=np.float32) - np.asarray(logits_cur, dtype=np.float32)))
     )
@@ -427,6 +450,12 @@ def evaluate_online_dual_critic_and_gae(
         "val_completed_hanchans": float(np.sum(done_han)),
         "val_teacher_rank_ce": val_tea_ce,
         "val_student_rank_ce": val_stu_ce,
+        "val_student_ece": compute_multiclass_ece(stu_p[completed], actor_rank[completed])
+        if n_completed
+        else float("nan"),
+        "val_south4_steps": float(np.sum(completed & (round_num >= 7))),
+        "val_truncated_games": float(np.sum(np.asarray(val_rollout.get("truncated", 0)))),
+        "val_timed_out_games": float(val_rollout.get("timed_out_games", 0)),
         "val_student_south4_ce": val_stu_s4_ce,
         "val_teacher_advantage": float(val_stu_ce - val_tea_ce) if np.isfinite(val_stu_ce) else float("nan"),
         "val_teacher_rank_r2": tea_r2,
@@ -447,181 +476,90 @@ def check_phase1_pass_gates(
     """Evaluate all five quantitative Phase 1 pass gates (`docs/ach_arch_phase1.md` Section 5)."""
     checks: Dict[str, Dict[str, Any]] = {}
 
-    def _add(name: str, passed: bool, value: float, target: str, dimension: str) -> None:
+    def add(name, dimension, predicate, target):
+        value = float(metrics.get(name, float("nan")))
         checks[name] = {
             "dimension": dimension,
-            "passed": bool(passed),
-            "value": float(value) if value is not None else float("nan"),
+            "passed": bool(np.isfinite(value) and predicate(value)),
+            "value": value,
             "target": target,
         }
 
-    def _in_range(val: float, lo: float, hi: float) -> bool:
-        return bool(np.isfinite(val) and (lo <= val <= hi))
+    def upper(name, dim, limit):
+        add(name, dim, lambda x: x <= limit, f"<= {limit}")
 
-    # D1: Infrastructure & Throughput
-    p_err = metrics.get("parity_max_abs_err", float("nan"))
-    p_mask = metrics.get("parity_masks_exact", 0.0)
-    _add(
-        "parity_max_abs_err",
-        bool(np.isfinite(p_err) and p_err <= gate_cfg.max_parity_abs_err and p_mask == 1.0),
-        p_err,
-        f"<= {gate_cfg.max_parity_abs_err:.0e} & masks=100%",
-        "D1",
-    )
-    sps = metrics.get("rollout_sps", float("nan"))
+    def lower(name, dim, limit):
+        add(name, dim, lambda x: x >= limit, f">= {limit}")
+
+    def interval(name, dim, bounds):
+        add(name, dim, lambda x: bounds[0] <= x <= bounds[1], str(bounds))
+
+    lower("production_run", "D1", 1)
+    lower("phase0_gate_passed", "D1", 1)
+    lower("parity_real_replay", "D1", 1)
+    lower("parity_games_checked", "D1", gate_cfg.min_parity_games)
+    lower("parity_steps_checked", "D1", 1)
+    lower("parity_masks_exact", "D1", 1)
+    lower("parity_private_exact", "D1", 1)
+    upper("parity_max_abs_err", "D1", gate_cfg.max_parity_abs_err)
+    upper("swap_recompiles", "D1", 0)
+    lower("rollout_sps", "D1", gate_cfg.min_rollout_sps if gate_cfg.enforce_tpu_speed_gates else 0.001)
     if gate_cfg.enforce_tpu_speed_gates:
-        _add("rollout_sps", bool(np.isfinite(sps) and sps >= gate_cfg.min_rollout_sps), sps, f">= {gate_cfg.min_rollout_sps:.0f}", "D1")
-        swap_oh = metrics.get("swap_overhead_frac", float("nan"))
-        _add(
-            "swap_overhead_frac",
-            bool(np.isfinite(swap_oh) and swap_oh <= gate_cfg.max_swap_overhead_frac),
-            swap_oh,
-            f"<= {gate_cfg.max_swap_overhead_frac:.2f}",
-            "D1",
-        )
-    else:
-        _add("rollout_sps", bool(np.isfinite(sps) and sps > 0.0), sps, "> 0 (non-TPU mode)", "D1")
-
-    # D2: 128 x 4 Duplicate Eval Self-Check
-    if "dup_pt_mean" in metrics:
-        d_pt = metrics["dup_pt_mean"]
-        d_rk = metrics["dup_avg_rank"]
-        d_se = metrics["dup_se_dup"]
-        d_el = metrics["dup_elapsed_sec"]
-        _add(
-            "dup_pt_bias",
-            bool(np.isfinite(d_pt) and abs(d_pt) <= gate_cfg.max_dup_pt_abs_bias),
-            d_pt,
-            f"in [-{gate_cfg.max_dup_pt_abs_bias}, +{gate_cfg.max_dup_pt_abs_bias}]",
-            "D2",
-        )
-        _add(
-            "dup_avg_rank",
-            _in_range(d_rk, *gate_cfg.dup_avg_rank_range),
-            d_rk,
-            f"in [{gate_cfg.dup_avg_rank_range[0]}, {gate_cfg.dup_avg_rank_range[1]}]",
-            "D2",
-        )
-        _add(
-            "dup_se_dup",
-            _in_range(d_se, *gate_cfg.dup_se_range),
-            d_se,
-            f"in [{gate_cfg.dup_se_range[0]}, {gate_cfg.dup_se_range[1]}]",
-            "D2",
-        )
-        if gate_cfg.enforce_tpu_speed_gates:
-            _add(
-                "dup_elapsed_sec",
-                bool(np.isfinite(d_el) and d_el <= gate_cfg.max_dup_eval_sec),
-                d_el,
-                f"<= {gate_cfg.max_dup_eval_sec:.0f}s",
-                "D2",
-            )
-    else:
-        _add("dup_eval_executed", False, 0.0, "128x4 duplicate self-check required", "D2")
-
-    # D3: Frozen Offline Macro Potential p_Phi(M)
-    mp_ce = metrics.get("macro_phi_val_ce", float("nan"))
-    mp_s4 = metrics.get("macro_phi_south4_ce", float("nan"))
-    mp_ece = metrics.get("macro_phi_ece", float("nan"))
-    mp_perm = metrics.get("macro_phi_perm_err", float("nan"))
-    _add(
-        "macro_phi_val_ce",
-        _in_range(mp_ce, *gate_cfg.macro_phi_ce_range),
-        mp_ce,
-        f"in [{gate_cfg.macro_phi_ce_range[0]}, {gate_cfg.macro_phi_ce_range[1]}]",
-        "D3",
-    )
-    _add(
-        "macro_phi_south4_ce",
-        bool(np.isfinite(mp_s4) and mp_s4 <= gate_cfg.max_macro_phi_south4_ce),
-        mp_s4,
-        f"<= {gate_cfg.max_macro_phi_south4_ce}",
-        "D3",
-    )
-    _add(
-        "macro_phi_ece",
-        bool(np.isfinite(mp_ece) and mp_ece <= gate_cfg.max_macro_phi_ece),
-        mp_ece,
-        f"<= {gate_cfg.max_macro_phi_ece}",
-        "D3",
-    )
-    _add(
-        "macro_phi_perm_err",
-        bool(np.isfinite(mp_perm) and mp_perm <= gate_cfg.max_macro_phi_perm_err),
-        mp_perm,
-        f"<= {gate_cfg.max_macro_phi_perm_err:.0e}",
-        "D3",
-    )
-
-    # D4: Dual Critic Online Warmup Accuracy + Zero-Bit Policy Drift
-    stu_ce = metrics.get("val_student_rank_ce", float("nan"))
-    tea_adv = metrics.get("val_teacher_advantage", float("nan"))
-    stu_bias = metrics.get("val_student_mean_bias", float("nan"))
-    stu_slope = metrics.get("val_student_cal_slope", float("nan"))
-    pol_drift = metrics.get("policy_max_drift", float("nan"))
-    logit_drift = metrics.get("policy_logit_max_drift", float("nan"))
-    _add(
-        "val_student_rank_ce",
-        bool(np.isfinite(stu_ce) and stu_ce <= gate_cfg.max_student_rank_ce),
-        stu_ce,
-        f"<= {gate_cfg.max_student_rank_ce}",
-        "D4",
-    )
-    _add(
-        "val_teacher_advantage",
-        bool(np.isfinite(tea_adv) and tea_adv > 0.0),
-        tea_adv,
-        "> 0.0 (Teacher < Student CE)",
-        "D4",
-    )
-    _add(
-        "val_student_mean_bias",
-        bool(np.isfinite(stu_bias) and stu_bias <= gate_cfg.max_student_mean_bias),
-        stu_bias,
-        f"<= {gate_cfg.max_student_mean_bias} pt",
-        "D4",
-    )
-    _add(
-        "val_student_cal_slope",
-        _in_range(stu_slope, *gate_cfg.student_cal_slope_range),
-        stu_slope,
-        f"in [{gate_cfg.student_cal_slope_range[0]}, {gate_cfg.student_cal_slope_range[1]}]",
-        "D4",
-    )
-    _add(
-        "policy_max_drift",
-        bool(np.isfinite(pol_drift) and pol_drift <= gate_cfg.max_policy_drift and logit_drift <= gate_cfg.max_policy_drift),
-        max(pol_drift, logit_drift),
-        "== 0.0 (zero-bit freeze)",
-        "D4",
-    )
-
-    # D5: Empty-Run Sparse-Reward GAE Probe
-    g_mean = metrics.get("gae_adv_mean", float("nan"))
-    g_std = metrics.get("gae_adv_std", float("nan"))
-    g_win = metrics.get("gae_win_corr", float("nan"))
-    g_di = metrics.get("gae_deal_in_corr", float("nan"))
-    _add(
+        upper("swap_overhead_frac", "D1", gate_cfg.max_swap_overhead_frac)
+        lower("rollout_num_envs", "D1", 64)
+    lower("dup_valid", "D2", 1)
+    lower("dup_num_walls", "D2", gate_cfg.min_dup_walls)
+    lower("dup_finished_games", "D2", gate_cfg.min_dup_walls * 4)
+    for name in ("dup_timed_out_games", "dup_truncated_games", "dup_wall_mismatches"):
+        upper(name, "D2", 0)
+    # Coupled identical-policy paths must be literally identical: each wall's
+    # four ranks are a permutation and its four placement rewards sum to C.
+    upper("dup_coupled_pt_abs", "D2", 1e-5)
+    upper("dup_coupled_rank_err", "D2", 1e-5)
+    interval("dup_se_dup", "D2", gate_cfg.dup_se_range)
+    upper("dup_null_z", "D2", 3.0)
+    if gate_cfg.enforce_tpu_speed_gates:
+        upper("dup_elapsed_sec", "D2", gate_cfg.max_dup_eval_sec)
+    lower("macro_phi_source_backed", "D3", 1)
+    upper("macro_phi_val_ce", "D3", gate_cfg.macro_phi_ce_range[1])
+    upper("macro_phi_south4_ce", "D3", gate_cfg.max_macro_phi_south4_ce)
+    lower("macro_phi_south4_samples", "D3", 100)
+    upper("macro_phi_ece", "D3", gate_cfg.max_macro_phi_ece)
+    upper("macro_phi_perm_err", "D3", gate_cfg.max_macro_phi_perm_err)
+    upper("macro_online_residual", "D3", gate_cfg.max_macro_online_residual)
+    upper("rb_brier_regression", "D3", gate_cfg.max_rb_brier_regression)
+    lower("val_completed_hanchans", "D4", gate_cfg.min_val_hanchans)
+    for name in ("val_timed_out_games", "val_truncated_games"):
+        upper(name, "D4", 0)
+    lower("val_south4_steps", "D4", gate_cfg.min_val_south4_steps)
+    upper("val_teacher_rank_ce", "D4", gate_cfg.max_teacher_rank_ce)
+    upper("val_student_rank_ce", "D4", gate_cfg.max_student_rank_ce)
+    upper("val_student_south4_ce", "D4", gate_cfg.max_student_south4_ce)
+    lower("val_teacher_rank_r2", "D4", gate_cfg.min_teacher_rank_r2)
+    lower("val_student_rank_r2", "D4", gate_cfg.min_student_rank_r2)
+    lower("val_teacher_advantage", "D4", 0)
+    upper("val_student_mean_bias", "D4", gate_cfg.max_student_mean_bias)
+    upper("val_student_ece", "D4", gate_cfg.max_student_ece)
+    interval("val_student_cal_slope", "D4", gate_cfg.student_cal_slope_range)
+    lower("student_ce_improvement", "D4", gate_cfg.min_student_ce_improvement)
+    lower("student_ce_improvement_ci_low", "D4", 0)
+    lower("teacher_ce_improvement", "D4", 0)
+    upper("policy_max_drift", "D4", 0)
+    upper("policy_logit_max_drift", "D4", 0)
+    lower("critic_max_delta", "D4", 1e-12)
+    add(
         "gae_adv_mean",
-        bool(np.isfinite(g_mean) and abs(g_mean) <= gate_cfg.max_gae_adv_abs_mean),
-        g_mean,
-        f"in [-{gate_cfg.max_gae_adv_abs_mean}, +{gate_cfg.max_gae_adv_abs_mean}]",
         "D5",
+        lambda x: abs(x) <= gate_cfg.max_gae_adv_abs_mean,
+        f"abs <= {gate_cfg.max_gae_adv_abs_mean}",
     )
-    _add(
-        "gae_adv_std",
-        _in_range(g_std, *gate_cfg.gae_adv_std_range),
-        g_std,
-        f"in [{gate_cfg.gae_adv_std_range[0]}, {gate_cfg.gae_adv_std_range[1]}]",
-        "D5",
-    )
-    _add("gae_win_corr", bool(np.isfinite(g_win) and g_win > 0.0), g_win, "> 0.0", "D5")
-    _add("gae_deal_in_corr", bool(np.isfinite(g_di) and g_di < 0.0), g_di, "< 0.0", "D5")
-
-    all_passed = all(c["passed"] for c in checks.values())
+    interval("gae_adv_std", "D5", gate_cfg.gae_adv_std_range)
+    add("gae_win_corr", "D5", lambda x: x > 0, "> 0")
+    add("gae_deal_in_corr", "D5", lambda x: x < 0, "< 0")
+    lower("gae_num_win_steps", "D5", 32)
+    lower("gae_num_deal_in_steps", "D5", 32)
     return {
-        "gate_passed": all_passed,
+        "gate_passed": gate_cfg.production and all(c["passed"] for c in checks.values()),
         "checks": checks,
         "failed_checks": [k for k, v in checks.items() if not v["passed"]],
     }
@@ -660,10 +598,179 @@ def _save_json_atomic(path: Path, payload: Any) -> Path:
 def load_phase1_ready_bundle(path: Path | str) -> Dict[str, Any]:
     """Load `phase1_ready.pkl` for Phase 2 RL handoff or inspection."""
     with open(path, "rb") as f:
-        return pickle.load(f)
+        payload = pickle.load(f)
+    if payload.get("format_version") != PHASE1_BUNDLE_FORMAT_VERSION or not payload.get("gate_passed"):
+        raise ValueError("Phase 2 requires a validated, current-format Phase 1 ready bundle")
+    # A payload cannot certify itself by carrying relaxed thresholds. Hardware
+    # speed checks are optional on CPU/GPU; statistical and accuracy minima are
+    # always the production defaults (or a stricter user configuration).
+    stored_gate = Phase1GateConfig(**payload["phase1_config"]["gate"])
+    strict_gate = Phase1GateConfig(enforce_tpu_speed_gates=stored_gate.enforce_tpu_speed_gates)
+    report = check_phase1_pass_gates(payload.get("metrics", {}), strict_gate)
+    if not report["gate_passed"] or _params_digest(payload["params"]) != payload.get("params_digest"):
+        raise ValueError("Phase 1 ready bundle evidence/parameter digest does not match")
+    return payload
 
 
-def train_phase1(
+def _params_digest(params: Any) -> str:
+    h = hashlib.sha256()
+    for path, leaf in jax.tree_util.tree_flatten_with_path(jax.device_get(params))[0]:
+        arr = np.asarray(leaf)
+        h.update(str(path).encode())
+        h.update(str((arr.shape, arr.dtype)).encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def collect_complete_validation(model_cfg, params, macro_params, macro_cfg, cfg, *, seed=None):
+    """Fixed independent games, each played from East-1 to its true terminal state.
+
+    Completed lanes are held (never reset), so no short-game selection bias is
+    introduced. Only compact probabilities and metadata are retained on the host.
+    """
+    e_size = min(cfg.rollout.num_envs, cfg.warmup.val_num_games)
+    t_steps = cfg.warmup.val_rollout_steps
+    fn = build_phase1_selfplay_rollout_fn(
+        model_cfg,
+        cfg.rollout,
+        macro_cfg,
+        num_envs=e_size,
+        rollout_steps=t_steps,
+        return_training_obs=False,
+        auto_reset=False,
+    )
+    env = mahjax.make(
+        "red_4p",
+        round_mode="half",
+        observe_type="dict",
+        round_end="auto",
+        auto_skip_forced=cfg.rollout.auto_skip_forced,
+    )
+    root = jax.random.PRNGKey(cfg.warmup.val_seed if seed is None else seed)
+    chunks = []
+    timed_out = 0
+    for start in range(0, cfg.warmup.val_num_games, e_size):
+        root, ki, kr = jax.random.split(root, 3)
+        st = jax.jit(jax.vmap(env.init))(jax.random.split(ki, e_size))
+        initial = jax.vmap(encode_full_phase0_step)(st)
+        initial["spatial_obs"] = initial["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
+        parts = []
+        for _ in range(0, cfg.warmup.val_max_steps, t_steps):
+            st, kr, traj = fn(st, kr, params, macro_params)
+            parts.append(jax.device_get(traj))
+            if bool(jnp.all(st.terminated | st.truncated)):
+                break
+        n_actual = min(e_size, cfg.warmup.val_num_games - start)
+        timed_out += int(np.sum(~np.asarray((st.terminated | st.truncated)[:n_actual])))
+        merged = {
+            k: np.concatenate([a[k] for a in parts], axis=0)[:, :n_actual]
+            for k in parts[0]
+            if np.ndim(parts[0][k]) >= 2 and k not in ("last_teacher_prob_all", "last_student_prob_all")
+        }
+        merged["last_student_prob_all"] = np.asarray(parts[-1]["last_student_prob_all"])[:n_actual]
+        # Only first observations are needed for exact policy-logit freeze checks.
+        for k in ("spatial_obs", "event_tokens", "event_mask"):
+            merged[k] = np.asarray(initial[k])[None, :n_actual]
+        chunks.append(merged)
+    max_t = max(x["teacher_prob"].shape[0] for x in chunks)
+    result = {}
+    for key in chunks[0]:
+        if key in ("spatial_obs", "event_tokens", "event_mask", "last_student_prob_all"):
+            axis = 0 if key == "last_student_prob_all" else 1
+            result[key] = np.concatenate([x[key] for x in chunks], axis=axis)
+            continue
+        padded = []
+        for chunk in chunks:
+            x = chunk[key]
+            pad = [(0, max_t - len(x))] + [(0, 0)] * (x.ndim - 1)
+            padded.append(np.pad(x, pad))
+        result[key] = np.concatenate(padded, axis=1)
+    # Correct sentinel for padded deal-in events; 0 would falsely tag seat 0.
+    result["deal_in_seat"] = np.where(result["valid_step"], result["deal_in_seat"], -1)
+    result["timed_out_games"] = timed_out
+    return result
+
+
+def compare_critic_validation(current, baseline, macro_params, macro_cfg, warmup_cfg=WarmupTrainConfig()):
+    """Paired per-hanchan improvements, never per-decision independent errors."""
+    out = {}
+    rank, complete = _propagate_online_final_ranks_4seat(
+        current["current_player"], current["final_rank_all_oh"], current["done_hanchan"]
+    )
+    mask = complete & current["valid_step"] & current["nontrivial"]
+    # Identical frozen policies and seeded streams must generate identical games.
+    for key in ("action", "current_player", "done_hanchan", "valid_step"):
+        if not np.array_equal(current[key], baseline[key]):
+            raise ValueError("Validation trajectories differ despite the frozen policy")
+    for head in ("student", "teacher"):
+        p, b = current[head + "_prob"], baseline[head + "_prob"]
+        ix = rank[..., None]
+        delta = np.log(np.clip(np.take_along_axis(p, ix, -1)[..., 0], 1e-7, 1)) - np.log(
+            np.clip(np.take_along_axis(b, ix, -1)[..., 0], 1e-7, 1)
+        )
+        per_game = np.sum(delta * mask, axis=0) / np.maximum(mask.sum(axis=0), 1)
+        out[head + "_ce_improvement"] = float(np.mean(per_game)) if mask.any() else float("nan")
+        rng = np.random.default_rng(404)
+        boot = per_game[rng.integers(0, len(per_game), size=(10000, len(per_game)))].mean(axis=1)
+        out[head + "_ce_improvement_ci_low"] = float(np.percentile(boot, 2.5)) if mask.any() else float("nan")
+    # Diagnose off-policy macro approximation on actual BC opening boundaries.
+    opening = complete & current["valid_step"] & current["opening_step"]
+    if np.any(opening):
+        tables = current["macro_table_before"][opening]
+        pred = np.asarray(predict_macro_phi_probs(macro_params, jnp.asarray(tables), macro_cfg))
+        # Every opening contributes all four seats, independent of dealer turn.
+        all_ranks = np.zeros(current["current_player"].shape + (4,), np.int32)
+        carry = np.zeros((all_ranks.shape[1], 4), np.int32)
+        finals = np.argmax(current["final_rank_all_oh"], axis=-1)
+        for t in range(len(all_ranks) - 1, -1, -1):
+            carry = np.where(current["done_hanchan"][t, :, None], finals[t], carry)
+            all_ranks[t] = carry
+        labels = np.eye(4)[all_ranks[opening]]
+        pred = pred.reshape(-1, 4)
+        labels = labels.reshape(-1, 4)
+        out["macro_online_residual"] = float(np.max(np.abs(np.mean(pred - labels, axis=0))))
+        # Coarse round strata expose shifts hidden by globally uniform ranks.
+        table_rounds = current["round_num"][opening]
+        for lo, hi in ((0, 3), (4, 6), (7, 11)):
+            select = np.repeat((table_rounds >= lo) & (table_rounds <= hi), 4)
+            if select.sum() >= 128:
+                out["macro_online_residual"] = max(
+                    out["macro_online_residual"], float(np.max(np.abs(np.mean((pred - labels)[select], axis=0))))
+                )
+    else:
+        out["macro_online_residual"] = float("nan")
+    # On the same complete trajectories, compare actual predictive errors of
+    # the scheduled macro mixture against alpha=0. No second stochastic run.
+    final_all = np.argmax(current["final_rank_all_oh"], axis=-1)[-1]
+    last = jax.nn.one_hot(final_all, 4)
+    args = {
+        "teacher_prob": jnp.asarray(current["teacher_prob"]),
+        "current_player": jnp.asarray(current["current_player"]),
+        "final_rank_all_oh": jnp.asarray(current["final_rank_all_oh"]),
+        "macro_phi_all": jnp.asarray(current["macro_phi_all"]),
+        "done_hanchan": jnp.asarray(current["done_hanchan"]),
+        "done_kyoku": jnp.asarray(current["done_kyoku"]),
+        "last_prob_all": last,
+        "decision_mask": jnp.asarray(current["valid_step"] & current["nontrivial"]),
+        "lambda_v": warmup_cfg.lambda_v,
+    }
+    alpha = compute_alpha_rb(
+        jnp.asarray(current["round_num"]),
+        alpha_east=warmup_cfg.alpha_rb_east,
+        alpha_south13=warmup_cfg.alpha_rb_south13,
+        alpha_south4=warmup_cfg.alpha_rb_south4,
+    )
+    with_rb = np.asarray(compute_simplex_td_lambda_targets_4seat(**args, alpha_rb=alpha))
+    without_rb = np.asarray(compute_simplex_td_lambda_targets_4seat(**args, alpha_rb=jnp.zeros_like(alpha)))
+    truth = np.eye(4)[rank]
+    brier_delta = np.sum((with_rb - truth) ** 2 - (without_rb - truth) ** 2, axis=-1)
+    out["rb_brier_regression"] = float(np.mean(brier_delta[mask])) if mask.any() else float("nan")
+    out["rb_target_variance"] = float(np.var(with_rb[mask], axis=0).mean()) if mask.any() else float("nan")
+    out["no_rb_target_variance"] = float(np.var(without_rb[mask], axis=0).mean()) if mask.any() else float("nan")
+    return out
+
+
+def train_phase1(  # noqa: C901 - ordered training, resume, validation and export stages
     phase0_bundle: Phase0Bundle,
     train_shards: Sequence[Path | str],
     val_shards: Sequence[Path | str],
@@ -673,6 +780,8 @@ def train_phase1(
     run_dup_eval: bool = True,
     resume: bool = True,
     verbose: bool = True,
+    raw_data_dir: Path | str | None = None,
+    stop_after_updates: int | None = None,
 ) -> Phase1TrainResult:
     """Execute the full Sovereign-Next Phase 1 pipeline end-to-end.
 
@@ -689,33 +798,59 @@ def train_phase1(
     bundle_dir = Path(out_dir)
     bundle_dir.mkdir(parents=True, exist_ok=True)
     macro_phi_path = bundle_dir / "macro_phi.pkl"
+    macro_provenance_path = bundle_dir / "macro_phi_provenance.json"
     wall_pool_path = bundle_dir / f"duplicate_wall_pool_{cfg.dup_eval.num_walls}x{cfg.dup_eval.max_kyokus_per_wall}.npz"
     ckpt_path = bundle_dir / "phase1_checkpoint.pkl"
     history_path = bundle_dir / "phase1_history.json"
     ready_path = bundle_dir / "phase1_ready.pkl"
     manifest_path = bundle_dir / "phase1_manifest.json"
+    # Revalidation must finish before this run can advertise readiness again.
+    ready_path.unlink(missing_ok=True)
+    (bundle_dir / "ema_params.msgpack").unlink(missing_ok=True)
 
     model_cfg: ModelConfig = phase0_bundle.config.model
     ref_params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), phase0_bundle.ema_params)
     assert_fp32_params(ref_params, label="phase0_ref_params")
 
-    all_metrics: Dict[str, float] = {}
+    if cfg.gate.production and not phase0_bundle.gate_passed:
+        raise ValueError("Phase 0 must pass its gates before Phase 1 training")
+    all_metrics: Dict[str, float] = {
+        "production_run": float(cfg.gate.production),
+        "phase0_gate_passed": float(phase0_bundle.gate_passed),
+    }
+    source_digest = "synthetic-smoke"
+    macro_train, macro_val = train_shards, val_shards
 
     # ------------------------------------------------------------------
     # Stage 1: Gate 1A — Offline-Online Feature & MacroPhi Parity
     # ------------------------------------------------------------------
-    parity_metrics = run_phase1_feature_parity_check(
-        num_envs=min(16, max(4, cfg.rollout.num_envs)),
-        num_steps=min(32, max(8, cfg.rollout.rollout_steps)),
-        seed=cfg.rollout.seed,
-        verbose=verbose,
-    )
+    if cfg.gate.production:
+        if raw_data_dir is None:
+            raise ValueError("Production Phase 1 requires raw_data_dir for 100-game replay and exact opening tables")
+        tr_path, va_path, parity_metrics, source_digest = prepare_phase1_source_inputs(
+            train_shards,
+            val_shards,
+            raw_data_dir,
+            bundle_dir / "source_inputs",
+            parity_games=cfg.gate.min_parity_games,
+            seed=cfg.rollout.seed,
+            max_train_samples=cfg.macro_phi.max_train_samples,
+            max_val_samples=cfg.macro_phi.max_val_samples,
+        )
+        macro_train, macro_val = [tr_path], [va_path]
+    else:
+        parity_metrics = run_phase1_feature_parity_check(
+            num_envs=min(4, cfg.rollout.num_envs), num_steps=8, seed=cfg.rollout.seed, verbose=verbose
+        )
     all_metrics.update(parity_metrics)
 
     # ------------------------------------------------------------------
     # Stage 2: Gate 3 — Frozen Offline Macro Potential p_Phi(M)
     # ------------------------------------------------------------------
+    macro_provenance = {"source_digest": source_digest, "config": asdict(cfg.macro_phi)}
     if resume and macro_phi_path.is_file():
+        if not macro_provenance_path.is_file() or json.loads(macro_provenance_path.read_text()) != macro_provenance:
+            raise ValueError("MacroPhi input/config provenance mismatch; rebuild in a new output directory")
         macro_phi_params, loaded_mp_cfg, macro_metrics = load_macro_phi(macro_phi_path)
         if verbose:
             print(
@@ -725,17 +860,55 @@ def train_phase1(
             )
     else:
         macro_phi_params_host, macro_metrics = train_macro_phi_from_shards(
-            train_shards=train_shards,
-            val_shards=val_shards,
+            train_shards=macro_train,
+            val_shards=macro_val,
             cfg=cfg.macro_phi,
             out_path=macro_phi_path,
             verbose=verbose,
         )
-        macro_phi_params = jax.tree_util.tree_map(
-            lambda x: jnp.asarray(x, dtype=jnp.float32), macro_phi_params_host
-        )
+        macro_phi_params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), macro_phi_params_host)
         loaded_mp_cfg = cfg.macro_phi
+        _save_json_atomic(macro_provenance_path, macro_provenance)
+    if loaded_mp_cfg != cfg.macro_phi:
+        raise ValueError("MacroPhi cache configuration differs; use a fresh output directory")
     all_metrics.update(macro_metrics)
+    if cfg.gate.production:
+        required_macro = ("macro_phi_val_ce", "macro_phi_south4_ce", "macro_phi_ece", "macro_phi_perm_err")
+        limits = (
+            cfg.gate.macro_phi_ce_range[1],
+            cfg.gate.max_macro_phi_south4_ce,
+            cfg.gate.max_macro_phi_ece,
+            cfg.gate.max_macro_phi_perm_err,
+        )
+        failed = [
+            name
+            for name, limit in zip(required_macro, limits)
+            if not np.isfinite(macro_metrics.get(name, np.nan)) or macro_metrics[name] > limit
+        ]
+        if failed:
+            _save_json_atomic(
+                manifest_path,
+                {"gate_passed": False, "stage": "macro_phi", "failed_checks": failed, "metrics": all_metrics},
+            )
+            raise ValueError("MacroPhi is not qualified for value targets: " + ", ".join(failed))
+
+    signature = hashlib.sha256(
+        json.dumps(
+            {
+                "config": asdict(cfg),
+                "source_digest": source_digest,
+                "phase0": _params_digest(ref_params),
+                "macro": _params_digest(macro_phi_params),
+                "jax_version": jax.__version__,
+                "backend": jax.default_backend(),
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    signature_path = bundle_dir / "run_signature.json"
+    if resume and signature_path.is_file() and json.loads(signature_path.read_text())["signature"] != signature:
+        raise ValueError("Resume source/config/Phase 0/MacroPhi mismatch; choose a new output directory")
+    _save_json_atomic(signature_path, {"signature": signature, "source_digest": source_digest})
 
     # ------------------------------------------------------------------
     # Stage 3: Gate 1B — Pure-JAX Rollout Compile, SPS & PyTree Swap
@@ -784,6 +957,26 @@ def train_phase1(
             verbose=verbose,
         )
         all_metrics.update(dup_metrics)
+        coupled = evaluate_duplicate_128x4(
+            model_cfg,
+            ref_params,
+            ref_params,
+            replace(cfg.dup_eval, common_play_keys=True),
+            wall_pool=wall_pool,
+            single_policy=True,
+            verbose=verbose,
+        )
+        all_metrics["dup_coupled_pt_abs"] = coupled["dup_max_wall_null_err"]
+        all_metrics["dup_coupled_rank_err"] = coupled["dup_max_wall_rank_err"]
+        all_metrics["dup_null_z"] = abs(dup_metrics["dup_pt_mean"]) / max(dup_metrics["dup_se_dup"], 1e-8)
+        if cfg.gate.production and (
+            dup_metrics["dup_valid"] != 1
+            or coupled["dup_valid"] != 1
+            or all_metrics["dup_coupled_pt_abs"] > 1e-5
+            or all_metrics["dup_coupled_rank_err"] > 1e-5
+        ):
+            _save_json_atomic(manifest_path, {"gate_passed": False, "stage": "duplicate_eval", "metrics": all_metrics})
+            raise ValueError("Duplicate evaluation integrity failed; no warmup update applied")
 
     # ------------------------------------------------------------------
     # Stage 5: Frozen-Backbone Dual Critic Warmup
@@ -800,6 +993,12 @@ def train_phase1(
     if resume and ckpt_path.is_file():
         with open(ckpt_path, "rb") as f:
             ck = pickle.load(f)
+        if ck.get("format_version") != 2 or ck.get("signature") != signature:
+            raise ValueError("Checkpoint lacks compatible exact-resume state")
+        if ck["num_envs"] != actual_num_envs:
+            raise ValueError("Exact resume requires the checkpoint's environment count")
+        env_state = jax.tree_util.tree_map(jnp.asarray, ck["env_state"])
+        rollout_rng = jnp.asarray(ck["rollout_rng"])
         params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), ck["params"])
         opt_state = jax.tree_util.tree_map(lambda x: jnp.asarray(x), ck["opt_state"])
         start_update = int(ck.get("update", 0))
@@ -837,6 +1036,7 @@ def train_phase1(
             alpha_rb=alpha_rb,
             last_prob_all=traj["last_teacher_prob_all"],
             lambda_v=w_cfg.lambda_v,
+            decision_mask=traj["valid_step"] & traj["nontrivial"],
         )
 
     @jax.jit
@@ -873,10 +1073,10 @@ def train_phase1(
                         priv_live_wall=lw,
                         freeze_backbone=True,
                     )
-                    return compute_phase1_critic_loss(out, pt, tp, w_cfg)
+                    return compute_phase1_critic_loss(out, pt, tp, w_cfg, dataset["sample_weight"][idx])
 
                 (loss_val, m), grads = jax.value_and_grad(_loss_fn, has_aux=True)(mp)
-                g_norm = optax.global_norm(grads)
+                g_norm = optax.tree.norm(grads)
                 updates, new_o = tx.update(grads, mo, mp)
                 new_p = optax.apply_updates(mp, updates)
                 m = dict(m)
@@ -891,13 +1091,21 @@ def train_phase1(
         (new_p, new_o), ep_ms = jax.lax.scan(_one_epoch, (cur_params, cur_opt), ep_keys)
         return new_p, new_o, jax.tree_util.tree_map(jnp.mean, ep_ms)
 
-    train_rng = jax.random.PRNGKey(int(w_cfg.seed) + 10_000 + start_update)
-    for upd in range(start_update + 1, int(w_cfg.num_updates) + 1):
+    train_rng = jnp.asarray(ck["train_rng"]) if start_update else jax.random.PRNGKey(int(w_cfg.seed) + 10_000)
+    best_path = bundle_dir / "best_critic.pkl"
+    best_score = float(ck.get("best_score", float("inf"))) if start_update else float("inf")
+    baseline_val = None
+    final_update = (
+        int(w_cfg.num_updates) if stop_after_updates is None else min(int(w_cfg.num_updates), stop_after_updates)
+    )
+    for upd in range(start_update + 1, final_update + 1):
         t_u0 = time.perf_counter()
         chunk_batches = []
         hanchans_done = 0
         for _ in range(num_chunks):
             env_state, rollout_rng, traj = rollout_fn(env_state, rollout_rng, params, macro_phi_params)
+            if not bool(traj["bootstrap_valid"]) or bool(jnp.any(traj["truncated"])):
+                raise ValueError("Rollout has invalid truncation/bootstrap; no critic update applied")
             p_targ = _compute_targets(traj)  # (T, E, 4)
             hanchans_done += int(jax.device_get(jnp.sum(traj["done_hanchan"])))
             chunk_batches.append(
@@ -910,6 +1118,7 @@ def train_phase1(
                     "priv_live_wall": traj["priv_live_wall"].reshape((-1,) + traj["priv_live_wall"].shape[2:]),
                     "opp_tenpai": traj["opp_tenpai"].reshape((-1,) + traj["opp_tenpai"].shape[2:]),
                     "p_target": p_targ.reshape((-1, NUM_PLAYERS)),
+                    "sample_weight": (traj["valid_step"] & traj["nontrivial"]).reshape(-1),
                 }
             )
 
@@ -937,8 +1146,28 @@ def train_phase1(
             "hanchans_completed": float(hanchans_done),
             "update_sec": float(dt),
             "effective_sps": float(total_samples / dt),
+            "valid_decisions": float(jax.device_get(jnp.sum(dataset["sample_weight"]))),
         }
         history.append(rec)
+        drift = measure_frozen_param_drift(ref_params, params)
+        if drift["policy_max_drift"] != 0.0 or not np.isfinite(step_m_host["total_loss"]):
+            raise ValueError("Phase 1 frozen parameters drifted or loss became nonfinite")
+        if (
+            cfg.gate.production
+            and w_cfg.validate_every > 0
+            and (upd % w_cfg.validate_every == 0 or upd == w_cfg.num_updates)
+        ):
+            selection = collect_complete_validation(
+                model_cfg, params, macro_phi_params, loaded_mp_cfg, cfg, seed=w_cfg.val_seed + 1
+            )
+            sm = evaluate_online_dual_critic_and_gae(model_cfg, params, ref_params, selection, w_cfg)
+            score = sm["val_student_rank_ce"] + sm["val_teacher_rank_ce"]
+            if sm["val_timed_out_games"] == 0 and np.isfinite(score) and score < best_score:
+                best_score = score
+                _save_pickle_atomic(
+                    best_path, {"params": jax.device_get(params), "score": score, "update": upd, "signature": signature}
+                )
+            rec["selection_critic_ce"] = float(score)
 
         if verbose and (upd == 1 or upd % max(1, int(w_cfg.log_every)) == 0 or upd == int(w_cfg.num_updates)):
             print(
@@ -950,10 +1179,17 @@ def train_phase1(
                 flush=True,
             )
 
-        if upd % max(1, int(w_cfg.checkpoint_every)) == 0 or upd == int(w_cfg.num_updates):
+        if upd % max(1, int(w_cfg.checkpoint_every)) == 0 or upd == final_update:
             _save_pickle_atomic(
                 ckpt_path,
                 {
+                    "format_version": 2,
+                    "signature": signature,
+                    "num_envs": actual_num_envs,
+                    "env_state": jax.device_get(env_state),
+                    "rollout_rng": jax.device_get(rollout_rng),
+                    "train_rng": jax.device_get(train_rng),
+                    "best_score": best_score,
                     "update": upd,
                     "params": jax.device_get(params),
                     "opt_state": jax.device_get(opt_state),
@@ -967,20 +1203,14 @@ def train_phase1(
     # ------------------------------------------------------------------
     # Stage 6: Gate 4 & 5 — Held-Out Online 4x BC Validation + GAE Probe
     # ------------------------------------------------------------------
-    val_t = int(w_cfg.val_rollout_steps)
-    val_rollout_fn = (
-        rollout_fn
-        if val_t == t_steps
-        else build_phase1_selfplay_rollout_fn(
-            model_cfg,
-            cfg.rollout,
-            loaded_mp_cfg,
-            num_envs=actual_num_envs,
-            rollout_steps=val_t,
-            return_training_obs=True,
-        )
-    )
-    _, _, val_traj = val_rollout_fn(env_state, rollout_rng, params, macro_phi_params)
+    if cfg.gate.production and best_path.is_file():
+        with best_path.open("rb") as f:
+            best = pickle.load(f)
+        if best["signature"] != signature:
+            raise ValueError("Selected critic belongs to another training run")
+        params = jax.tree_util.tree_map(jnp.asarray, best["params"])
+        all_metrics["selected_update"] = float(best["update"])
+    val_traj = collect_complete_validation(model_cfg, params, macro_phi_params, loaded_mp_cfg, cfg)
     online_metrics = evaluate_online_dual_critic_and_gae(
         model_cfg=model_cfg,
         params=params,
@@ -990,6 +1220,8 @@ def train_phase1(
         rank_points=cfg.dup_eval.rank_points,
     )
     all_metrics.update(online_metrics)
+    baseline_val = collect_complete_validation(model_cfg, ref_params, macro_phi_params, loaded_mp_cfg, cfg)
+    all_metrics.update(compare_critic_validation(val_traj, baseline_val, macro_phi_params, loaded_mp_cfg, w_cfg))
     if verbose:
         print(
             f"[Phase1:OnlineVal] completed_hanchans={int(online_metrics['val_completed_hanchans'])} "
@@ -1013,15 +1245,21 @@ def train_phase1(
     # Stage 7: 5D Pass-Gate Evaluation & `phase1_ready.pkl` Export
     # ------------------------------------------------------------------
     gate_report = check_phase1_pass_gates(all_metrics, cfg.gate)
+    if final_update < cfg.warmup.num_updates:
+        gate_report["gate_passed"] = False
+        gate_report["failed_checks"].append("training_incomplete")
     params_host = jax.device_get(params)
     macro_phi_host = jax.device_get(macro_phi_params)
 
     # Also write msgpack compatible with Phase 0 / Phase 2 loaders
-    save_params(params_host, bundle_dir / "ema_params.msgpack")
+    save_params(params_host, bundle_dir / "candidate_params.msgpack")
 
     ready_payload = {
         "format_version": PHASE1_BUNDLE_FORMAT_VERSION,
         "params": params_host,
+        "params_digest": _params_digest(params_host),
+        "source_digest": source_digest,
+        "signature": signature,
         "phase0_optimal_temperature": float(phase0_bundle.optimal_temperature),
         "phase0_best_step": int(phase0_bundle.best_step),
         "phase0_config": asdict(phase0_bundle.config),
@@ -1033,7 +1271,15 @@ def train_phase1(
         "gate_report": gate_report,
         "metrics": all_metrics,
     }
-    _save_pickle_atomic(ready_path, ready_payload)
+    candidate_path = bundle_dir / "phase1_candidate.pkl"
+    _save_pickle_atomic(candidate_path, ready_payload)
+    if gate_report["gate_passed"]:
+        _save_pickle_atomic(ready_path, ready_payload)
+        save_params(params_host, bundle_dir / "ema_params.msgpack")
+    else:
+        # A failed rerun must not leave an older file named ready in this run.
+        ready_path.unlink(missing_ok=True)
+        (bundle_dir / "ema_params.msgpack").unlink(missing_ok=True)
 
     manifest = {
         "format_version": PHASE1_BUNDLE_FORMAT_VERSION,
@@ -1050,7 +1296,7 @@ def train_phase1(
     _save_json_atomic(manifest_path, manifest)
 
     return Phase1TrainResult(
-        ready_bundle_path=ready_path,
+        ready_bundle_path=ready_path if gate_report["gate_passed"] else candidate_path,
         manifest_path=manifest_path,
         params=params_host,
         macro_phi_params=macro_phi_host,

@@ -1,15 +1,8 @@
-"""Frozen 12-dim Macro-Table Potential Distribution p_Phi(M) in Delta^4 for Phase 1.
+"""Frozen 12-dim macro distribution with seat order and tie priority preserved.
 
-Key design guarantees:
-1. Exact 12-dim seat-symmetric macro features M:
-   [my_score_norm, opp_score_diffs_sorted (3), my_rank_norm, is_dealer,
-    dealer_score_diff, round_norm, is_south, is_all_last, honba_norm, kyotaku_norm].
-2. Exact player-permutation equivariance (error ~0.0, << 1e-3):
-   Because opponent score diffs are sorted and every seat is evaluated through the
-   same shared MLP, swapping ANY two seats' (scores, dealer, init_wind) permutes the
-   4-seat output matrix identically.
-3. Exact parity between offline Phase 0 shards (`spatial_obs`, `round_num`) and live
-   MahJax `State`, requiring ZERO shard rebuild.
+The 12 inputs contain four ordered scores, initial self wind, relative dealer
+wind, round, honba, kyotaku, current rank, south and all-last indicators. No
+opponent score sorting: future dealer opportunities and tie priorities survive.
 """
 
 from __future__ import annotations
@@ -50,45 +43,35 @@ def encode_macro_features_from_table(
     init_wind: jnp.ndarray,
 ) -> jnp.ndarray:
     """Encode `(4, 12)` seat-symmetric macro features for ALL 4 absolute seats."""
-    sc = jnp.asarray(scores, dtype=jnp.float32)  # (4,) in 100-pt units
-    iw = jnp.asarray(init_wind, dtype=jnp.int32)  # (4,)
-    scores_diff = jnp.clip((sc - 250.0) / 250.0, -2.0, 2.0)  # matches `ach/features.py`
+    sc = jnp.asarray(scores, dtype=jnp.float32)
+    iw = jnp.asarray(init_wind, dtype=jnp.int32)
+    rn = jnp.asarray(round_num, dtype=jnp.float32)
 
-    ahead = (sc[None, :] > sc[:, None]) | ((sc[None, :] == sc[:, None]) & (iw[None, :] < iw[:, None]))
-    rank_norm = ahead.sum(axis=1).astype(jnp.float32) / 3.0  # (4,)
-
-    dealer_i = jnp.asarray(dealer, dtype=jnp.int32)
-    is_dealer = (jnp.arange(NUM_PLAYERS, dtype=jnp.int32) == dealer_i).astype(jnp.float32)  # (4,)
-    dealer_sc_diff = scores_diff[dealer_i]
-
-    r_val = jnp.asarray(round_num, dtype=jnp.int32)
-    round_norm = jnp.clip(r_val.astype(jnp.float32) / 7.0, 0.0, 1.5)
-    is_south = (r_val >= 4).astype(jnp.float32)
-    is_all_last = (r_val >= 7).astype(jnp.float32)
-    honba_norm = jnp.clip(jnp.asarray(honba, dtype=jnp.float32) / 5.0, 0.0, 2.0)
-    kyotaku_norm = jnp.clip(jnp.asarray(kyotaku, dtype=jnp.float32) / 4.0, 0.0, 2.0)
-
-    def _one_seat(seat_idx: jnp.ndarray) -> jnp.ndarray:
-        my_sc = scores_diff[seat_idx]
-        others = (seat_idx + jnp.arange(1, NUM_PLAYERS, dtype=jnp.int32)) % NUM_PLAYERS
-        opp_diffs = jnp.sort(scores_diff[others] - my_sc)  # (3,) strictly permutation-invariant
+    # Canonicalize by physical starting wind, not array/player ID. This preserves
+    # clockwise order and tie priority under arbitrary relabeling of player IDs.
+    def _one_seat(seat):
+        order = jnp.argsort((iw - iw[seat]) % 4)
+        ahead = (sc > sc[seat]) | ((sc == sc[seat]) & (iw < iw[seat]))
         return jnp.concatenate(
             [
-                my_sc[None],
-                opp_diffs,
-                rank_norm[seat_idx][None],
-                is_dealer[seat_idx][None],
-                (dealer_sc_diff - my_sc)[None],
-                round_norm[None],
-                is_south[None],
-                is_all_last[None],
-                honba_norm[None],
-                kyotaku_norm[None],
-            ],
-            axis=0,
+                (sc[order] - 250.0) / 250.0,
+                jnp.array(
+                    [
+                        iw[seat] / 3.0,
+                        ((iw[dealer] - iw[seat]) % 4) / 3.0,
+                        rn / 7.0,
+                        honba / 5.0,
+                        kyotaku / 4.0,
+                        jnp.sum(ahead) / 3.0,
+                        (rn >= 4).astype(jnp.float32),
+                        (rn >= 7).astype(jnp.float32),
+                    ],
+                    dtype=jnp.float32,
+                ),
+            ]
         )
 
-    return jax.vmap(_one_seat)(jnp.arange(NUM_PLAYERS, dtype=jnp.int32))  # (4, 12)
+    return jax.vmap(_one_seat)(jnp.arange(4))
 
 
 def encode_macro_features_from_state(state: State) -> jnp.ndarray:
@@ -109,41 +92,16 @@ def encode_macro_features_from_shard_np(
     round_num: np.ndarray,
 ) -> np.ndarray:
     """Extract `(B, 12)` macro features from Phase 0 shard arrays (exact parity with `State`)."""
-    # Global scalars are broadcast identically across all 34 tile positions -> read tile 0.
     g = np.asarray(spatial_obs[:, 0, :], dtype=np.float32)
-    scores_diff = g[:, _CH_SCORES_DIFF]  # (B, 4) rotated: [me, shimo, toimen, kami]
-    dealer_oh = g[:, _CH_DEALER_OH]  # (B, 4)
-    rank_oh = g[:, _CH_RANK_OH]  # (B, 4)
-    honba_norm = g[:, _CH_HONBA_NORM : _CH_HONBA_NORM + 1]
-    kyotaku_norm = g[:, _CH_KYOTAKU_NORM : _CH_KYOTAKU_NORM + 1]
-
-    my_sc = scores_diff[:, 0:1]
-    opp_diffs = np.sort(scores_diff[:, 1:4] - my_sc, axis=-1)  # (B, 3)
-    rank_idx = np.sum(rank_oh * np.array([[0.0, 1.0, 2.0, 3.0]], dtype=np.float32), axis=-1, keepdims=True)
-    rank_norm = rank_idx / 3.0
-    is_dealer = dealer_oh[:, 0:1]
-    dealer_sc_diff = np.sum(dealer_oh * scores_diff, axis=-1, keepdims=True) - my_sc
-
-    r_val = np.asarray(round_num, dtype=np.int32)[:, None]
-    round_norm = np.clip(r_val.astype(np.float32) / 7.0, 0.0, 1.5)
-    is_south = (r_val >= 4).astype(np.float32)
-    is_all_last = (r_val >= 7).astype(np.float32)
-
-    return np.concatenate(
-        [
-            my_sc,
-            opp_diffs,
-            rank_norm,
-            is_dealer,
-            dealer_sc_diff,
-            round_norm,
-            is_south,
-            is_all_last,
-            honba_norm,
-            kyotaku_norm,
-        ],
-        axis=-1,
-    ).astype(np.float32)
+    # Recover integer score units before normalization, removing fp16 storage
+    # roundoff. Source-backed production data does not use these clipped shards.
+    sc = np.rint(g[:, _CH_SCORES_DIFF] * 250.0 + 250.0).astype(np.int32)
+    dl = np.argmax(g[:, _CH_DEALER_OH], axis=-1)
+    rn = np.asarray(round_num, dtype=np.int32)
+    iw = (np.arange(4)[None, :] + (rn - dl)[:, None]) % 4
+    hb = np.rint(g[:, _CH_HONBA_NORM] * 5).astype(np.int32)
+    ky = np.rint(g[:, _CH_KYOTAKU_NORM] * 4).astype(np.int32)
+    return np.asarray(jax.vmap(encode_macro_features_from_table)(sc, rn, hb, ky, dl, iw))[:, 0, :]
 
 
 class MacroPhiNet(nn.Module):
@@ -174,8 +132,9 @@ def predict_macro_phi_probs(
 ) -> jnp.ndarray:
     """Predict strictly calibrated rank probabilities in Delta^4."""
     model = MacroPhiNet(hidden_dim=cfg.hidden_dim, num_layers=cfg.num_layers)
-    logits = model.apply(params, macro_features)
-    return jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+    logits = model.apply({"params": params["params"]}, macro_features)
+    temperature = jnp.asarray(params.get("temperature", 1.0), dtype=jnp.float32)
+    return jax.nn.softmax(logits.astype(jnp.float32) / temperature, axis=-1)
 
 
 def compute_multiclass_ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 15) -> float:
@@ -262,8 +221,19 @@ def _extract_opening_macro_dataset(
     min_rem_wall: int,
     max_samples: int,
     seed: int,
+    allow_legacy: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract `(features [N, 12], final_rank [N], round_num [N])` for kyoku-start states."""
+    if not shard_paths:
+        raise ValueError("MacroPhi requires source opening datasets")
+    first = load_shard(shard_paths[0], keys=("features", "final_rank", "round_num", "game_id"))
+    if "features" in first:
+        arrays = [load_shard(p, keys=("features", "final_rank", "round_num", "game_id")) for p in shard_paths]
+        return tuple(np.concatenate([a[k] for a in arrays]) for k in ("features", "final_rank", "round_num"))
+    if not allow_legacy:
+        raise ValueError(
+            "Production MacroPhi requires exact pre-deal source datasets; decision shards are insufficient"
+        )
     feats_list: List[np.ndarray] = []
     ranks_list: List[np.ndarray] = []
     rounds_list: List[np.ndarray] = []
@@ -327,13 +297,29 @@ def train_macro_phi_from_shards(
         min_rem_wall=cfg.opening_min_rem_wall,
         max_samples=cfg.max_train_samples,
         seed=cfg.seed,
+        allow_legacy=cfg.allow_legacy_shards,
     )
     x_va, y_va, r_va = _extract_opening_macro_dataset(
         val_shards,
         min_rem_wall=cfg.opening_min_rem_wall,
         max_samples=cfg.max_val_samples,
         seed=cfg.seed + 1,
+        allow_legacy=cfg.allow_legacy_shards,
     )
+    source_backed = "features" in load_shard(train_shards[0], keys=("features",))
+    if source_backed:
+        gids = np.concatenate([load_shard(p, keys=("game_id",))["game_id"] for p in train_shards])
+        val_gids = np.concatenate([load_shard(p, keys=("game_id",))["game_id"] for p in val_shards])
+        if np.intersect1d(gids, val_gids).size:
+            raise ValueError("MacroPhi train/validation game overlap")
+        unique = np.random.default_rng(cfg.seed).permutation(np.unique(gids))
+        if len(unique) < 3:
+            raise ValueError("MacroPhi requires at least three training games for independent calibration")
+        cal_mask = np.isin(gids, unique[: max(1, len(unique) // 10)])
+    else:
+        cal_mask = np.arange(len(x_tr)) % 5 == 0
+    x_cal, y_cal = x_tr[cal_mask], y_tr[cal_mask]
+    x_tr, y_tr = x_tr[~cal_mask], y_tr[~cal_mask]
     if verbose:
         print(
             f"[Phase1:MacroPhi] extracted opening states: train={x_tr.shape[0]:,} val={x_va.shape[0]:,}",
@@ -373,6 +359,7 @@ def train_macro_phi_from_shards(
         return jax.nn.softmax(model.apply(p, xb), axis=-1)
 
     rng = np.random.default_rng(int(cfg.seed))
+    best_ce, best_params = float("inf"), params
     for ep in range(int(cfg.epochs)):
         perm = rng.permutation(n_tr)
         for start in range(0, n_tr, bs):
@@ -381,20 +368,45 @@ def train_macro_phi_from_shards(
                 continue
             params, opt_state, _ = _step(params, opt_state, jnp.asarray(x_tr[idx]), jnp.asarray(y_tr[idx]))
 
+        cal_probs = np.concatenate(
+            [np.asarray(_eval(params, jnp.asarray(x_cal[i : i + bs]))) for i in range(0, len(x_cal), bs)]
+        )
+        cal_ce = float(np.mean(-np.log(np.clip(cal_probs[np.arange(len(y_cal)), y_cal], 1e-7, 1.0))))
+        if cal_ce < best_ce:
+            best_ce, best_params = cal_ce, params
+    params = best_params
+    cal_logits = np.concatenate(
+        [np.asarray(model.apply(params, jnp.asarray(x_cal[i : i + bs]))) for i in range(0, len(x_cal), bs)]
+    )
+    temperatures = np.linspace(0.7, 1.5, 81)
+
+    def _cal_ce(temp):
+        z = cal_logits.astype(np.float64) / temp
+        z -= z.max(axis=-1, keepdims=True)
+        return float(np.mean(np.log(np.exp(z).sum(axis=-1)) - z[np.arange(len(y_cal)), y_cal]))
+
+    temperature = float(min(temperatures, key=_cal_ce))
     # Evaluate on validation opening states
     val_probs_chunks: List[np.ndarray] = []
     for start in range(0, x_va.shape[0], bs):
         val_probs_chunks.append(np.asarray(jax.device_get(_eval(params, jnp.asarray(x_va[start : start + bs])))))
-    val_probs = np.concatenate(val_probs_chunks, axis=0)
+    raw_probs = np.concatenate(val_probs_chunks, axis=0)
+    val_logits = np.log(np.clip(raw_probs, 1e-30, 1.0)) / temperature
+    val_probs = np.exp(val_logits - val_logits.max(axis=-1, keepdims=True))
+    val_probs /= val_probs.sum(axis=-1, keepdims=True)
+    params = dict(params, temperature=jnp.float32(temperature))
     row_idx = np.arange(y_va.shape[0])
     ce_vec = -np.log(np.clip(val_probs[row_idx, y_va], 1e-7, 1.0))
     val_ce = float(np.mean(ce_vec))
     s4_mask = r_va >= 7
-    south4_ce = float(np.mean(ce_vec[s4_mask])) if np.any(s4_mask) else val_ce
+    south4_ce = float(np.mean(ce_vec[s4_mask])) if np.any(s4_mask) else float("nan")
     ece = compute_multiclass_ece(val_probs, y_va, n_bins=15)
     perm_err = measure_macro_phi_permutation_error(params, cfg=cfg, num_tables=256, seed=cfg.seed)
 
     metrics = {
+        "macro_phi_source_backed": float(source_backed),
+        "macro_phi_temperature": temperature,
+        "macro_phi_south4_samples": float(s4_mask.sum()),
         "macro_phi_train_samples": float(x_tr.shape[0]),
         "macro_phi_val_samples": float(x_va.shape[0]),
         "macro_phi_val_ce": val_ce,
@@ -428,7 +440,7 @@ def save_macro_phi(
     tmp = dst.with_suffix(dst.suffix + ".tmp")
     with open(tmp, "wb") as f:
         pickle.dump(
-            {"config": asdict(cfg), "params": jax.device_get(params), "metrics": dict(metrics)},
+            {"format_version": 2, "config": asdict(cfg), "params": jax.device_get(params), "metrics": dict(metrics)},
             f,
             protocol=pickle.HIGHEST_PROTOCOL,
         )
@@ -439,6 +451,8 @@ def save_macro_phi(
 def load_macro_phi(path: Path | str) -> Tuple[Dict[str, Any], MacroPhiConfig, Dict[str, float]]:
     with open(path, "rb") as f:
         payload = pickle.load(f)
+    if payload.get("format_version") != 2:
+        raise ValueError("Stale MacroPhi cache; rebuild with the source-backed Phase 1 pipeline")
     cfg = MacroPhiConfig(**payload["config"])
     params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), payload["params"])
     return params, cfg, dict(payload.get("metrics", {}))

@@ -31,7 +31,6 @@ _CH_DEALER_OH = slice(62, 66)
 _CH_HONBA_NORM = 75
 _CH_KYOTAKU_NORM = 76
 _CH_SCORES_DIFF = slice(86, 90)
-_CH_RANK_OH = slice(90, 94)
 
 
 def encode_macro_features_from_table(
@@ -105,17 +104,29 @@ def encode_macro_features_from_shard_np(
 
 
 class MacroPhiNet(nn.Module):
-    """Lightweight 3-layer fp32 MLP mapping 12-dim macro table state M -> 4-rank logits."""
+    """Score-aware fp32 MLP; preserve absolute score-gap magnitudes (no LayerNorm)."""
 
     hidden_dim: int = 96
     num_layers: int = 3
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
-        h = x.astype(jnp.float32)
+        x = x.astype(jnp.float32)
+        # Derived features add no information and preserve player-ID equivariance.
+        # Explicit phase/dealer indicators avoid learning discrete boundaries from
+        # scalar encodings; score gaps remain measurable without normalization.
+        h = jnp.concatenate(
+            [
+                x,
+                x[..., 0, None] - x[..., 1:4],
+                jax.nn.one_hot(jnp.rint(x[..., 6] * 7).astype(jnp.int32), 12),
+                jax.nn.one_hot(jnp.rint(x[..., 5] * 3).astype(jnp.int32), 4),
+                jax.nn.one_hot(jnp.rint(x[..., 4] * 3).astype(jnp.int32), 4),
+            ],
+            axis=-1,
+        )
         for i in range(max(int(self.num_layers) - 1, 1)):
             h = nn.Dense(self.hidden_dim, name=f"fc_{i}", dtype=jnp.float32, param_dtype=jnp.float32)(h)
-            h = nn.LayerNorm(dtype=jnp.float32, name=f"ln_{i}")(h)
             h = nn.gelu(h)
         return nn.Dense(NUM_PLAYERS, name="rank_out", dtype=jnp.float32, param_dtype=jnp.float32)(h)
 
@@ -283,7 +294,7 @@ def _extract_opening_macro_dataset(
     return X, Y, R
 
 
-def train_macro_phi_from_shards(
+def train_macro_phi_from_shards(  # noqa: C901 - fitting, selection, calibration and final evaluation
     train_shards: Sequence[Path | str],
     val_shards: Sequence[Path | str],
     cfg: MacroPhiConfig = MacroPhiConfig(),
@@ -315,14 +326,23 @@ def train_macro_phi_from_shards(
         unique = np.random.default_rng(cfg.seed).permutation(np.unique(gids))
         if len(unique) < 3:
             raise ValueError("MacroPhi requires at least three training games for independent calibration")
-        cal_mask = np.isin(gids, unique[: max(1, len(unique) // 10)])
+        n_hold = min(max(1, len(unique) // 20), (len(unique) - 1) // 2)
+        selection_mask = np.isin(gids, unique[:n_hold])
+        calibration_mask = np.isin(gids, unique[n_hold : 2 * n_hold])
     else:
-        cal_mask = np.arange(len(x_tr)) % 5 == 0
-    x_cal, y_cal = x_tr[cal_mask], y_tr[cal_mask]
-    x_tr, y_tr = x_tr[~cal_mask], y_tr[~cal_mask]
+        # Synthetic smoke datasets alone may lack independent game IDs.
+        selection_mask = np.arange(len(x_tr)) % 10 == 0
+        calibration_mask = np.arange(len(x_tr)) % 10 == 1
+    x_select, y_select = x_tr[selection_mask], y_tr[selection_mask]
+    x_cal, y_cal = x_tr[calibration_mask], y_tr[calibration_mask]
+    fit_mask = ~(selection_mask | calibration_mask)
+    x_tr, y_tr = x_tr[fit_mask], y_tr[fit_mask]
+    if min(len(x_tr), len(x_select), len(x_cal), len(x_va)) == 0:
+        raise ValueError("MacroPhi fitting, selection, calibration and validation sets must all be nonempty")
     if verbose:
         print(
-            f"[Phase1:MacroPhi] extracted opening states: train={x_tr.shape[0]:,} val={x_va.shape[0]:,}",
+            f"[Phase1:MacroPhi] opening states: fit={len(x_tr):,} select={len(x_select):,} "
+            f"calibrate={len(x_cal):,} val={len(x_va):,}; max_epochs={cfg.epochs}",
             flush=True,
         )
 
@@ -333,7 +353,7 @@ def train_macro_phi_from_shards(
     steps_per_epoch = max(1, n_tr // bs)
     total_steps = max(2, steps_per_epoch * int(cfg.epochs))
 
-    warmup_steps = min(max(1, total_steps // 10), total_steps - 1)
+    warmup_steps = min(max(1, steps_per_epoch * 2), total_steps - 1)
     sched = optax.warmup_cosine_decay_schedule(
         init_value=0.0,
         peak_value=float(cfg.learning_rate),
@@ -356,55 +376,77 @@ def train_macro_phi_from_shards(
 
     @jax.jit
     def _eval(p, xb):
-        return jax.nn.softmax(model.apply(p, xb), axis=-1)
+        return model.apply(p, xb).astype(jnp.float32)
+
+    def _logits(p, x):
+        # Pad the tail to keep a single compiled forward shape on TPU.
+        chunks = []
+        for start in range(0, len(x), bs):
+            xb = x[start : start + bs]
+            n = len(xb)
+            if n < bs:
+                xb = np.pad(xb, ((0, bs - n), (0, 0)), mode="edge")
+            chunks.append(np.asarray(jax.device_get(_eval(p, jnp.asarray(xb))))[:n])
+        return np.concatenate(chunks)
+
+    def _ce(logits, labels):
+        z = np.asarray(logits, np.float64)
+        z = z - z.max(axis=-1, keepdims=True)
+        return np.log(np.exp(z).sum(axis=-1)) - z[np.arange(len(labels)), labels]
 
     rng = np.random.default_rng(int(cfg.seed))
-    best_ce, best_params = float("inf"), params
-    for ep in range(int(cfg.epochs)):
+    best_ce, best_params, best_epoch, stale = float("inf"), params, 0, 0
+    history = []
+    for ep in range(1, int(cfg.epochs) + 1):
         perm = rng.permutation(n_tr)
-        for start in range(0, n_tr, bs):
+        losses = []
+        for start in range(0, n_tr - bs + 1, bs):
             idx = perm[start : start + bs]
-            if idx.size < bs and n_tr >= bs:
-                continue
-            params, opt_state, _ = _step(params, opt_state, jnp.asarray(x_tr[idx]), jnp.asarray(y_tr[idx]))
-
-        cal_probs = np.concatenate(
-            [np.asarray(_eval(params, jnp.asarray(x_cal[i : i + bs]))) for i in range(0, len(x_cal), bs)]
-        )
-        cal_ce = float(np.mean(-np.log(np.clip(cal_probs[np.arange(len(y_cal)), y_cal], 1e-7, 1.0))))
-        if cal_ce < best_ce:
-            best_ce, best_params = cal_ce, params
+            params, opt_state, loss = _step(params, opt_state, jnp.asarray(x_tr[idx]), jnp.asarray(y_tr[idx]))
+            losses.append(loss)
+        select_ce = float(np.mean(_ce(_logits(params, x_select), y_select)))
+        train_ce = float(np.mean(np.asarray(jax.device_get(jnp.stack(losses)))))
+        improved = select_ce < best_ce - cfg.early_stop_min_delta
+        if improved:
+            best_ce, best_params, best_epoch, stale = select_ce, params, ep, 0
+        else:
+            stale += 1
+        history.append({"epoch": ep, "train_ce": train_ce, "selection_ce": select_ce})
+        if verbose:
+            print(
+                f"[Phase1:MacroPhi {ep:02d}/{cfg.epochs}] train_ce={train_ce:.4f} "
+                f"select_ce={select_ce:.4f} best={best_ce:.4f}@{best_epoch}",
+                flush=True,
+            )
+        if ep >= cfg.min_epochs and stale >= cfg.early_stop_patience:
+            break
     params = best_params
-    cal_logits = np.concatenate(
-        [np.asarray(model.apply(params, jnp.asarray(x_cal[i : i + bs]))) for i in range(0, len(x_cal), bs)]
-    )
+    cal_logits = _logits(params, x_cal)
     temperatures = np.linspace(0.7, 1.5, 81)
-
-    def _cal_ce(temp):
-        z = cal_logits.astype(np.float64) / temp
-        z -= z.max(axis=-1, keepdims=True)
-        return float(np.mean(np.log(np.exp(z).sum(axis=-1)) - z[np.arange(len(y_cal)), y_cal]))
-
-    temperature = float(min(temperatures, key=_cal_ce))
-    # Evaluate on validation opening states
-    val_probs_chunks: List[np.ndarray] = []
-    for start in range(0, x_va.shape[0], bs):
-        val_probs_chunks.append(np.asarray(jax.device_get(_eval(params, jnp.asarray(x_va[start : start + bs])))))
-    raw_probs = np.concatenate(val_probs_chunks, axis=0)
-    val_logits = np.log(np.clip(raw_probs, 1e-30, 1.0)) / temperature
-    val_probs = np.exp(val_logits - val_logits.max(axis=-1, keepdims=True))
+    temperature = float(min(temperatures, key=lambda t: np.mean(_ce(cal_logits / t, y_cal))))
+    val_logits = _logits(params, x_va).astype(np.float64) / temperature
+    val_logits -= val_logits.max(axis=-1, keepdims=True)
+    val_probs = np.exp(val_logits)
     val_probs /= val_probs.sum(axis=-1, keepdims=True)
     params = dict(params, temperature=jnp.float32(temperature))
-    row_idx = np.arange(y_va.shape[0])
-    ce_vec = -np.log(np.clip(val_probs[row_idx, y_va], 1e-7, 1.0))
+    ce_vec = _ce(val_logits, y_va)
     val_ce = float(np.mean(ce_vec))
-    s4_mask = r_va >= 7
+    s4_mask = r_va == 7
+    extension_mask = r_va >= 8
     south4_ce = float(np.mean(ce_vec[s4_mask])) if np.any(s4_mask) else float("nan")
     ece = compute_multiclass_ece(val_probs, y_va, n_bins=15)
     perm_err = measure_macro_phi_permutation_error(params, cfg=cfg, num_tables=256, seed=cfg.seed)
 
     metrics = {
         "macro_phi_source_backed": float(source_backed),
+        "macro_phi_best_epoch": float(best_epoch),
+        "macro_phi_epochs_completed": float(len(history)),
+        "macro_phi_selection_ce": float(best_ce),
+        "macro_phi_calibration_ce": float(np.mean(_ce(cal_logits / temperature, y_cal))),
+        "macro_phi_selection_samples": float(len(x_select)),
+        "macro_phi_calibration_samples": float(len(x_cal)),
+        "macro_phi_extension_samples": float(np.sum(extension_mask)),
+        "macro_phi_extension_ce": float(np.mean(ce_vec[extension_mask])) if np.any(extension_mask) else float("nan"),
         "macro_phi_temperature": temperature,
         "macro_phi_south4_samples": float(s4_mask.sum()),
         "macro_phi_train_samples": float(x_tr.shape[0]),
@@ -415,6 +457,10 @@ def train_macro_phi_from_shards(
         "macro_phi_perm_err": perm_err,
         "macro_phi_num_params": float(sum(int(leaf.size) for leaf in jax.tree_util.tree_leaves(params))),
     }
+    for r in range(12):
+        mask = r_va == r
+        metrics[f"macro_phi_round_{r}_samples"] = float(mask.sum())
+        metrics[f"macro_phi_round_{r}_ce"] = float(np.mean(ce_vec[mask])) if np.any(mask) else float("nan")
     if verbose:
         print(
             f"[Phase1:MacroPhi] val_ce={val_ce:.4f} south4_ce={south4_ce:.4f} "
@@ -424,6 +470,13 @@ def train_macro_phi_from_shards(
 
     params_host = jax.device_get(params)
     if out_path is not None:
+        import json
+
+        history_path = Path(out_path).with_name("macro_phi_history.json")
+        tmp = history_path.with_suffix(".tmp")
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(history, indent=2))
+        os.replace(tmp, history_path)
         save_macro_phi(out_path, params_host, cfg=cfg, metrics=metrics)
     return params_host, metrics
 
@@ -440,7 +493,7 @@ def save_macro_phi(
     tmp = dst.with_suffix(dst.suffix + ".tmp")
     with open(tmp, "wb") as f:
         pickle.dump(
-            {"format_version": 2, "config": asdict(cfg), "params": jax.device_get(params), "metrics": dict(metrics)},
+            {"format_version": 3, "config": asdict(cfg), "params": jax.device_get(params), "metrics": dict(metrics)},
             f,
             protocol=pickle.HIGHEST_PROTOCOL,
         )
@@ -451,7 +504,7 @@ def save_macro_phi(
 def load_macro_phi(path: Path | str) -> Tuple[Dict[str, Any], MacroPhiConfig, Dict[str, float]]:
     with open(path, "rb") as f:
         payload = pickle.load(f)
-    if payload.get("format_version") != 2:
+    if payload.get("format_version") != 3 or payload["config"].get("architecture_version") != 3:
         raise ValueError("Stale MacroPhi cache; rebuild with the source-backed Phase 1 pipeline")
     cfg = MacroPhiConfig(**payload["config"])
     params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), payload["params"])

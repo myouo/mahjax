@@ -1,0 +1,124 @@
+{
+  "source": "nikketryhard/tenhou-houou-mjai",
+  "selection": "newest 60000, chronological 57000/3000 hanchans",
+  "macro_table_cap": 1500000,
+  "seed": 42,
+  "feature_version": 2,
+  "architecture_version": 3,
+  "sample_weight": "four seats per pre-deal kyoku; tables sampled as a group",
+  "metrics": {
+    "macro_phi_source_backed": 1.0,
+    "macro_phi_best_epoch": 26.0,
+    "macro_phi_epochs_completed": 32.0,
+    "macro_phi_selection_ce": 1.107214286362961,
+    "macro_phi_calibration_ce": 1.1199175521547853,
+    "macro_phi_selection_samples": 74704.0,
+    "macro_phi_calibration_samples": 74612.0,
+    "macro_phi_extension_samples": 648.0,
+    "macro_phi_extension_ce": 1.1052663124385735,
+    "macro_phi_temperature": 1.02,
+    "macro_phi_south4_samples": 12016.0,
+    "macro_phi_train_samples": 1350684.0,
+    "macro_phi_val_samples": 128112.0,
+    "macro_phi_val_ce": 1.1149076927803336,
+    "macro_phi_south4_ce": 0.6641201690542387,
+    "macro_phi_ece": 0.004473494505266829,
+    "macro_phi_perm_err": 0.0,
+    "macro_phi_num_params": 13157.0,
+    "macro_phi_round_0_samples": 17800.0,
+    "macro_phi_round_0_ce": 1.356859533245451,
+    "macro_phi_round_1_samples": 17364.0,
+    "macro_phi_round_1_ce": 1.3047860309671682,
+    "macro_phi_round_2_samples": 17232.0,
+    "macro_phi_round_2_ce": 1.242214214131326,
+    "macro_phi_round_3_samples": 16512.0,
+    "macro_phi_round_3_ce": 1.176922490485249,
+    "macro_phi_round_4_samples": 16240.0,
+    "macro_phi_round_4_ce": 1.1072579639527107,
+    "macro_phi_round_5_samples": 15392.0,
+    "macro_phi_round_5_ce": 1.009140138488275,
+    "macro_phi_round_6_samples": 14908.0,
+    "macro_phi_round_6_ce": 0.8703136326246489,
+    "macro_phi_round_7_samples": 12016.0,
+    "macro_phi_round_7_ce": 0.6641201690542387,
+    "macro_phi_round_8_samples": 388.0,
+    "macro_phi_round_8_ce": 1.109746117493013,
+    "macro_phi_round_9_samples": 156.0,
+    "macro_phi_round_9_ce": 1.116138459214255,
+    "macro_phi_round_10_samples": 72.0,
+    "macro_phi_round_10_ce": 1.1643558347017682,
+    "macro_phi_round_11_samples": 32.0,
+    "macro_phi_round_11_ce": 0.8649955355298558
+  },
+  "confidence_intervals": {
+    "all": {
+      "samples": 128112,
+      "ce": 1.1149077415466309,
+      "hanchan_bootstrap_95_ci": [
+        1.1054330538471289,
+        1.1243411069916673
+      ]
+    },
+    "south4": {
+      "samples": 12016,
+      "ce": 0.6641201972961426,
+      "hanchan_bootstrap_95_ci": [
+        0.6406820587343249,
+        0.6876083873144337
+      ]
+    },
+    "extension": {
+      "samples": 648,
+      "ce": 1.1052663326263428,
+      "hanchan_bootstrap_95_ci": [
+        1.0415331607256126,
+        1.1712088972264036
+      ]
+    }
+  },
+  "artifacts": {
+    "train.npz": "7648f1ad17588765abc45e8a8fce15fa57d110293db55ed3a3e360f2b8bd1fb7",
+    "val.npz": "3e728f07de4456914798b0fbae874102daec53c497fc65e485627fe7e681ce9e",
+    "macro_v3.pkl": "965790a7e0ee5b186e900db709893f2d9f8f33258d7e2b86cb35164b7bcca94b"
+  },
+  "reference_experiments": [
+    {
+      "architecture": "original 96x96 LayerNorm MLP",
+      "epochs": 32,
+      "val_ce": 1.1154216527872878,
+      "south4_and_extension_ce": 0.6864737228117295
+    },
+    {
+      "architecture": "128x96 MLP, explicit gaps and discrete context",
+      "epochs": 32,
+      "val_ce": 1.115223460007156,
+      "south4_and_extension_ce": 0.6870871093503287
+    },
+    {
+      "architecture": "Gaussian score-noise prior + 96x96 residual MLP",
+      "epochs": 32,
+      "val_ce": 1.1152982069890802,
+      "south4_and_extension_ce": 0.687973964019961
+    },
+    {
+      "architecture": "larger MLP + round experts",
+      "epochs": 48,
+      "val_ce": 1.1149972060768547,
+      "south4_only_ce": 0.6642723854350783,
+      "south4_and_extension_ce": 0.6866297318990432
+    }
+  ],
+  "limits": {
+    "val_ce": 1.13,
+    "south4_ce": 0.7,
+    "ece": 0.015,
+    "permutation_error": 0.001
+  },
+  "limitations": [
+    "Local CPU reproduction; exact upstream shard ID filtering may slightly change fitting tables.",
+    "Architecture comparisons are empirical references, not a proof of Bayes entropy or an information-theoretic lower bound.",
+    "Thresholds calibrated on this dataset require independent future data confirmation.",
+    "Final val not used for per-run epoch selection or temperature fitting; threshold selection necessarily uses aggregate benchmark evidence.",
+    "No Phase 1 dual-critic warmup or policy update ran in these experiments."
+  ]
+}

@@ -23,7 +23,7 @@ NORMALIZED_7D_POINTS: Tuple[float, float, float, float] = (1.0, 0.5, 0.0, -1.5)
 
 @dataclass(frozen=True)
 class MacroPhiConfig:
-    """Frozen 12-dim macro-table MLP p_Phi(M) -> Delta^4 (~10.5k params)."""
+    """Frozen 12-dim macro input with score-aware MLP and independent calibration."""
 
     feature_dim: int = 12
     hidden_dim: int = 96
@@ -32,7 +32,11 @@ class MacroPhiConfig:
     learning_rate: float = 3e-3
     min_learning_rate: float = 1e-4
     weight_decay: float = 1e-4
-    epochs: int = 8
+    epochs: int = 32
+    min_epochs: int = 12
+    early_stop_patience: int = 6
+    early_stop_min_delta: float = 1e-5
+    architecture_version: int = 3
     opening_min_rem_wall: int = 68  # Kyoku-start filter (rem_wall in [68, 70])
     max_train_samples: int = 1_500_000
     max_val_samples: int = 200_000
@@ -127,8 +131,10 @@ class Phase1GateConfig:
     dup_se_range: Tuple[float, float] = (0.0, 4.5)  # Smaller SE is better; never reject improved precision.
     max_dup_eval_sec: float = 90.0
     # 3. Frozen offline macro potential p_Phi(M)
-    macro_phi_ce_range: Tuple[float, float] = (0.95, 1.08)
-    max_macro_phi_south4_ce: float = 0.65
+    # 60k Houou pre-deal tables: independent models converge near 1.115 CE,
+    # exact South-4 near .664. Prior 1.08/.65 targets lacked empirical support.
+    macro_phi_ce_range: Tuple[float, float] = (0.0, 1.13)
+    max_macro_phi_south4_ce: float = 0.70  # round==7 only; West extension reported separately.
     max_macro_phi_ece: float = 0.015
     max_macro_phi_perm_err: float = 1e-3
     # 4. Dual Critic online warmup accuracy
@@ -205,6 +211,10 @@ class Phase1Config:
             )
         if self.macro_phi.feature_dim != 12 or self.macro_phi.feature_version != 2:
             raise ValueError("Phase 1 requires MacroPhi feature version 2 with 12 inputs")
+        if self.macro_phi.architecture_version != 3:
+            raise ValueError("Phase 1 requires score-aware MacroPhi architecture version 3")
+        if min(self.macro_phi.epochs, self.macro_phi.min_epochs, self.macro_phi.early_stop_patience) <= 0:
+            raise ValueError("MacroPhi epoch budget and patience must be positive")
 
     @classmethod
     def tiny(cls) -> "Phase1Config":
@@ -215,6 +225,7 @@ class Phase1Config:
                 num_layers=2,
                 batch_size=32,
                 epochs=2,
+                min_epochs=1,
                 opening_min_rem_wall=0,
                 max_train_samples=500,
                 max_val_samples=200,

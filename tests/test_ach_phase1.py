@@ -544,6 +544,9 @@ def test_phase1_pass_gate_logic_and_notebook_structure():
         {"val_teacher_rank_r2": -100},
         {"student_ce_improvement": -0.01},
         {"student_ce_improvement_ci_low": -0.01},
+        {"macro_phi_val_ce": 1.14},
+        {"macro_phi_south4_ce": 0.71},
+        {"macro_phi_ece": 0.02},
     ):
         assert not check_phase1_pass_gates(dict(perfect, **changes), gate_cfg)["gate_passed"]
     assert check_phase1_pass_gates(dict(perfect, dup_se_dup=0.01), gate_cfg)["gate_passed"]
@@ -711,3 +714,91 @@ def test_frozen_drift_rejects_nonfinite_and_bit_changes():
     assert measure_frozen_param_drift(params, negative_zero)["policy_max_drift"] > 0
     bad = {"params": {"policy": {"x": np.array([np.nan], np.float32)}}}
     assert measure_frozen_param_drift(params, bad)["policy_max_drift"] == float("inf")
+
+
+def test_macro_phi_selection_calibration_and_exact_south4(tmp_path):
+    from ach.phase1_macro_phi import encode_macro_features_from_table
+
+    def source(path, game_ids, rounds):
+        xs, ys, rs, gs = [], [], [], []
+        for gid in game_ids:
+            for rn in rounds:
+                feats = encode_macro_features_from_table(
+                    jnp.array([400, 300, 200, 100]), rn, 0, 0, rn % 4, jnp.arange(4)
+                )
+                xs.append(np.asarray(feats))
+                ys.append(np.arange(4))
+                rs.append(np.full(4, rn))
+                gs.append(np.full(4, gid))
+        np.savez(
+            path,
+            features=np.concatenate(xs),
+            final_rank=np.concatenate(ys),
+            round_num=np.concatenate(rs),
+            game_id=np.concatenate(gs),
+        )
+
+    tr, va = tmp_path / "tr.npz", tmp_path / "va.npz"
+    source(tr, range(20), [0, 7, 8])
+    source(va, range(100, 104), [7, 8])
+    cfg = MacroPhiConfig(hidden_dim=16, num_layers=2, batch_size=16, epochs=3, min_epochs=1)
+    dst = tmp_path / "macro_phi.pkl"
+    params, metrics = train_macro_phi_from_shards([tr], [va], cfg, out_path=dst, verbose=False)
+    assert metrics["macro_phi_south4_samples"] == 16
+    assert metrics["macro_phi_extension_samples"] == 16
+    assert metrics["macro_phi_selection_samples"] == 12
+    assert metrics["macro_phi_calibration_samples"] == 12
+    assert metrics["macro_phi_train_samples"] == 216
+    assert metrics["macro_phi_epochs_completed"] == 3
+    assert 1 <= metrics["macro_phi_best_epoch"] <= 3
+    history = json.loads(dst.with_name("macro_phi_history.json").read_text())
+    assert len(history) == 3 and "selection_ce" in history[-1]
+    # Altering the final validation labels cannot change fitting, selected
+    # weights, best epoch or temperature (all use training-game subsets only).
+    arrays = dict(np.load(va))
+    arrays["final_rank"] = 3 - arrays["final_rank"]
+    np.savez(va, **arrays)
+    other, other_metrics = train_macro_phi_from_shards([tr], [va], cfg, verbose=False)
+    for a, b in zip(jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(other)):
+        np.testing.assert_array_equal(a, b)
+    assert metrics["macro_phi_best_epoch"] == other_metrics["macro_phi_best_epoch"]
+    # A version 2 cache must not silently restore into a different network.
+    payload = pickle.loads(dst.read_bytes())
+    payload["format_version"] = 2
+    dst.write_bytes(pickle.dumps(payload))
+    with pytest.raises(ValueError, match="Stale MacroPhi"):
+        load_macro_phi(dst)
+
+
+def test_macro_cache_upgrade_only_before_critic_updates(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    import ach.phase1_trainer as trainer
+
+    cfg = Phase1Config.tiny()
+    p0 = Phase0Bundle(config=Phase0Config.tiny(), ema_params={"params": {"policy": jnp.zeros(1)}}, gate_passed=True)
+    macro = init_macro_phi_params(jax.random.PRNGKey(15), cfg.macro_phi)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "macro_phi.pkl").write_bytes(pickle.dumps({"format_version": 2}))
+    (out / "macro_phi_provenance.json").write_text(json.dumps({"config": {"architecture_version": 2}}))
+    calls = []
+    monkeypatch.setattr(trainer, "run_phase1_feature_parity_check", lambda **kwargs: {})
+
+    def rebuild(**kwargs):
+        calls.append("rebuild")
+        return macro, {}
+
+    def end_after_macro(**kwargs):
+        raise RuntimeError("reached rollout")
+
+    monkeypatch.setattr(trainer, "train_macro_phi_from_shards", rebuild)
+    monkeypatch.setattr(trainer, "run_rollout_with_oom_fallback", end_after_macro)
+    with pytest.raises(RuntimeError, match="reached rollout"):
+        trainer.train_phase1(p0, [], [], out, cfg, run_dup_eval=False, verbose=False)
+    assert calls == ["rebuild"]
+    assert json.loads((out / "macro_phi_provenance.json").read_text())["config"] == asdict(cfg.macro_phi)
+    (out / "phase1_checkpoint.pkl").write_bytes(b"existing-critic-state")
+    with pytest.raises(ValueError, match="changed after critic updates"):
+        trainer.train_phase1(p0, [], [], out, cfg, run_dup_eval=False, verbose=False)
+    assert calls == ["rebuild"]

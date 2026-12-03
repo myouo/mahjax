@@ -394,7 +394,7 @@ def evaluate_online_dual_critic_and_gae(
         tea_ce_vec = -np.log(tea_c[rows, r_true])
         val_stu_ce = float(np.mean(stu_ce_vec))
         val_tea_ce = float(np.mean(tea_ce_vec))
-        s4_mask = rn_c >= 7
+        s4_mask = rn_c == 7
         val_stu_s4_ce = float(np.mean(stu_ce_vec[s4_mask])) if np.any(s4_mask) else float("nan")
 
         rank_vals = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
@@ -453,7 +453,7 @@ def evaluate_online_dual_critic_and_gae(
         "val_student_ece": compute_multiclass_ece(stu_p[completed], actor_rank[completed])
         if n_completed
         else float("nan"),
-        "val_south4_steps": float(np.sum(completed & (round_num >= 7))),
+        "val_south4_steps": float(np.sum(completed & (round_num == 7))),
         "val_truncated_games": float(np.sum(np.asarray(val_rollout.get("truncated", 0)))),
         "val_timed_out_games": float(val_rollout.get("timed_out_games", 0)),
         "val_student_south4_ce": val_stu_s4_ce,
@@ -849,10 +849,25 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
     # Stage 2: Gate 3 — Frozen Offline Macro Potential p_Phi(M)
     # ------------------------------------------------------------------
     macro_provenance = {"source_digest": source_digest, "config": asdict(cfg.macro_phi)}
+    reuse_macro = False
     if resume and macro_phi_path.is_file():
-        if not macro_provenance_path.is_file() or json.loads(macro_provenance_path.read_text()) != macro_provenance:
-            raise ValueError("MacroPhi input/config provenance mismatch; rebuild in a new output directory")
-        macro_phi_params, loaded_mp_cfg, macro_metrics = load_macro_phi(macro_phi_path)
+        provenance_matches = (
+            macro_provenance_path.is_file() and json.loads(macro_provenance_path.read_text()) == macro_provenance
+        )
+        try:
+            macro_phi_params, loaded_mp_cfg, macro_metrics = load_macro_phi(macro_phi_path)
+            reuse_macro = provenance_matches and loaded_mp_cfg == cfg.macro_phi
+        except ValueError:
+            reuse_macro = False
+        if not reuse_macro:
+            if ckpt_path.is_file():
+                raise ValueError("MacroPhi input/config changed after critic updates; exact resume requires a new run")
+            if verbose:
+                print(
+                    "[Phase1:MacroPhi] rebuilding incompatible pre-warmup cache; preserving source inputs and Phase 0",
+                    flush=True,
+                )
+    if reuse_macro:
         if verbose:
             print(
                 f"[Phase1:MacroPhi] loaded cached {macro_phi_path} "

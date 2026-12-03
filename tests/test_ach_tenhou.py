@@ -495,3 +495,91 @@ def test_phase1_requires_one_wall_completion_for_the_entire_game(tmp_path):
     (raw / "game.json").write_text("\n".join(json.dumps(e) for e in events))
     with pytest.raises(ValueError, match="neither shuffled_v1 nor historical sorted_v0"):
         run_source_shard_parity([shard], [TenhouRef(raw, "game.json", 2024, 0, 42)], num_games=1, verbose=False)
+
+
+def _kyuushu_then_tsumo_events() -> List[dict]:
+    from mahjong_rl.data.mjai_parquet_converter import _FULL_TILE_COUNTS
+
+    hand = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33]
+    rem = _FULL_TILE_COUNTS.copy()
+    for tile in hand + [1, 2]:
+        rem[tile] -= 1
+    tiles = np.repeat(np.arange(37), rem)
+    np.random.default_rng(71).shuffle(tiles)
+    hands = [hand] + [tiles[i * 13 : (i + 1) * 13].tolist() for i in range(3)]
+    first = [
+        {"type": "start_game", "kyoku_first": 0, "aka_flag": True},
+        {
+            "type": "start_kyoku",
+            "bakaze": "E",
+            "kyoku": 1,
+            "honba": 0,
+            "kyotaku": 0,
+            "oya": 0,
+            "scores": [25000] * 4,
+            "dora_marker": "3m",
+            "tehais": [[mjai.tile_to_mjai(int(t)) for t in h] for h in hands],
+        },
+        {"type": "tsumo", "actor": 0, "pai": "2m"},
+        {"type": "ryukyoku", "deltas": [0, 0, 0, 0]},
+        {"type": "end_kyoku"},
+    ]
+    second = _early_tsumo_events()
+    second[1]["honba"] = 1
+    return first + second[1:]
+
+
+@pytest.mark.parametrize("completion", ["shuffled_v1", "sorted_v0"])
+def test_phase1_parity_stops_at_special_draw_and_checks_next_round(tmp_path, completion):
+    from ach.phase1_data import run_source_shard_parity
+    from ach.real_data import _batch_arrays, _host_arrays_from_batch, _step_arrays
+    from mahjong_rl.data.mjai_parquet_converter import _init_round_state_from_deck
+
+    events = _kyuushu_then_tsumo_events()
+    parsed = parse_mjai_events_to_rounds(events, wall_completion=completion)
+    assert len(parsed) == 2
+    pr = parsed[0]
+    st = jax.jit(_init_round_state_from_deck)(
+        pr.deck, jnp.int8(0), jnp.int32(0), jnp.int8(0), jnp.int8(0), pr.init_wind, pr.scores
+    )
+    env = mjai._replay_env(ENV_ID, "half")[0]
+    after = jax.jit(env.step)(st, jnp.int32(Action.KYUUSHU), jax.random.PRNGKey(0))
+    assert int(after.round_state.honba) == 1
+    assert not bool(after.round_state.terminated_round)
+    jobs = [
+        RoundJob(
+            p.deck,
+            p.round_num,
+            p.honba,
+            p.kyotaku,
+            p.dealer,
+            p.init_wind,
+            p.scores,
+            p.ev_actors,
+            p.ev_actions,
+            p.n_events,
+            42,
+            0,
+            np.argmax(p.final_rank_matrix_4x4, axis=-1).astype(np.uint8),
+        )
+        for p in parsed
+    ]
+    out = jax.device_get(build_ach_replayer(max_steps_per_round=8)(*_batch_arrays(jobs)))
+    valid, clean, enc, acts, cps, r_idx = _host_arrays_from_batch(out, jobs, len(jobs))
+    assert clean.all()
+    arrays = _step_arrays(enc, acts, cps, r_idx, jobs)
+    np.testing.assert_array_equal(arrays["action_id"], [Action.KYUUSHU, Action.TSUMO])
+    shard = save_shard(tmp_path / "shards", 0, arrays)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "game.json").write_text("\n".join(json.dumps(e) for e in events))
+    ref = TenhouRef(raw, "game.json", 2024, 0, 42)
+    report = run_source_shard_parity([shard], [ref], num_games=1, verbose=False)
+    assert report["parity_steps_checked"] == 2
+    assert report[f"parity_wall_{completion}_games"] == 1
+    # The next kyoku must still be checked; ending the whole game on the first
+    # special draw would silently miss this corrupt decision.
+    arrays["priv_opp_hands"][1, 0, 0, 0] = 2
+    np.savez(shard, **arrays)
+    with pytest.raises(ValueError, match="row=1 tensor=priv_opp_hands"):
+        run_source_shard_parity([shard], [ref], num_games=1, verbose=False)

@@ -207,6 +207,12 @@ def _check_source_game(  # noqa: C901 - independent action replay with every sto
                         raise ShardParityMismatch(member, cursor, key)
                 cursor += 1
             st = step_fn(st, jnp.int32(action), jax.random.PRNGKey(0))
+            # Special abortive draws deal the next kyoku immediately, including
+            # under round_end='confirm'. The Phase 0 replayer ends this source
+            # slice on KYUUSHU; its post-state need not retain terminated_round.
+            # Check the action's pre-state above, then validate consumption below.
+            if action == Action.KYUUSHU:
+                break
         else:
             raise ValueError(f"Replay exceeded safety limit: {member}")
         trailing_draw = ev_cursor == pr.n_events - 1 and pr.ev_actions[ev_cursor] == Action.KYUUSHU

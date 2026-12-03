@@ -38,6 +38,7 @@ from ach.phase1_config import (
 )
 from ach.phase1_macro_phi import encode_macro_features_from_state, predict_macro_phi_probs
 from mahjax.common.action import Action
+from mahjax.common.shanten import Shanten
 from mahjax.mahjong_4p.constants import NUM_PLAYERS
 from mahjong_rl.features.obs_2d import clean_auto_reset_state
 
@@ -349,7 +350,7 @@ def evaluate_sparse_gae_probe(
     win_np = np.asarray(jax.device_get(rollout["is_win_actor"] & ~voided), dtype=bool)
     di_np = np.asarray(jax.device_get(is_di), dtype=bool)
 
-    mask = np.asarray(jax.device_get(rollout.get("valid_step", jnp.ones_like(rollout["done_hanchan"]))), bool)
+    mask = np.array(jax.device_get(rollout.get("valid_step", jnp.ones_like(rollout["done_hanchan"]))), bool, copy=True)
     mask &= np.asarray(jax.device_get(rollout.get("nontrivial", jnp.ones_like(rollout["done_hanchan"]))), bool)
 
     adv_m = adv_np[mask]
@@ -446,7 +447,7 @@ def desync_hanchan_envs(
 
 
 @lru_cache(maxsize=8)
-def build_phase1_selfplay_rollout_fn(
+def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstrap modes
     model_cfg: ModelConfig,
     rollout_cfg: RolloutConfig,
     macro_phi_cfg: MacroPhiConfig,
@@ -456,6 +457,7 @@ def build_phase1_selfplay_rollout_fn(
     return_training_obs: bool = True,
     auto_reset: bool = True,
     with_opponents: bool = False,
+    retain_critic_cache: bool = False,
 ) -> Callable[[Any, jax.Array, Any, Any], Tuple[Any, jax.Array, Dict[str, jnp.ndarray]]]:
     """Build a single-compile `@jax.jit` rollout function for `4x BC` Phase 1 collection.
 
@@ -477,7 +479,7 @@ def build_phase1_selfplay_rollout_fn(
     reset_mode = str(rollout_cfg.reset_mode)
 
     @jax.jit
-    def _rollout(
+    def _rollout(  # noqa: C901 - static collection/cache/bootstrap modes
         env_state: Any,
         rng_key: jax.Array,
         model_params: Any,
@@ -490,20 +492,28 @@ def build_phase1_selfplay_rollout_fn(
             k, k_act, k_step, k_reset = jax.random.split(k, 4)
 
             clean_st = jax.vmap(clean_auto_reset_state)(st)
-            enc = jax.vmap(encode_full_phase0_step)(clean_st)
+            enc = jax.vmap(lambda s: encode_full_phase0_step(s, compute_tenpai=not rollout_cfg.defer_teacher))(clean_st)
             # Phase 0 learns from compact fp16 shards. Match that exact public
             # input representation in online collection and critic updates.
             enc["spatial_obs"] = enc["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
             cp = clean_st.current_player.astype(jnp.int32)  # (E,)
 
+            private_inputs = (
+                {}
+                if rollout_cfg.defer_teacher
+                else {
+                    "priv_opp_hands": enc["priv_opp_hands"],
+                    "priv_opp_red": enc["priv_opp_red"],
+                    "priv_live_wall": enc["priv_live_wall"],
+                }
+            )
             out = model.apply(
                 model_params,
                 spatial_obs=enc["spatial_obs"],
                 event_tokens=enc["event_tokens"],
                 event_mask=enc["event_mask"],
-                priv_opp_hands=enc["priv_opp_hands"],
-                priv_opp_red=enc["priv_opp_red"],
-                priv_live_wall=enc["priv_live_wall"],
+                return_critic_cache=rollout_cfg.defer_teacher or retain_critic_cache,
+                **private_inputs,
             )
             pol_logits = out["policy_logits"].astype(jnp.float32)
             if with_opponents:
@@ -523,7 +533,11 @@ def build_phase1_selfplay_rollout_fn(
             acts = jax.vmap(jax.random.categorical)(act_keys, masked_logits).astype(jnp.int32)
             chosen_logp = log_probs[jnp.arange(e_size, dtype=jnp.int32), acts]
 
-            tea_prob = jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
+            tea_prob = (
+                jnp.full((e_size, 4), 0.25, jnp.float32)
+                if rollout_cfg.defer_teacher
+                else jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
+            )
             stu_prob = jax.nn.softmax(out["student_rank_logits"].astype(jnp.float32), axis=-1)
 
             step_keys = jax.random.split(k_step, e_size)
@@ -596,7 +610,15 @@ def build_phase1_selfplay_rollout_fn(
                 "is_win_actor": is_win_actor,
                 "triple_ron": is_triple_ron,
                 "deal_in_seat": deal_in_seat,
+                "opp_meld_counts": enc["opp_meld_counts"],
             }
+            if rollout_cfg.defer_teacher or retain_critic_cache:
+                item["critic_student_input"] = out["critic_student_input"]
+                item["critic_h_pub"] = out["h_pub"]
+                item["critic_h_spatial"] = out["critic_h_spatial"]
+                item["critic_public_spatial"] = out["critic_public_spatial"]
+                for key in ("priv_opp_hands", "priv_opp_red", "priv_live_wall", "opp_tenpai"):
+                    item[key] = enc[key].astype(jnp.uint8)
             if return_training_obs:
                 item["spatial_obs"] = enc["spatial_obs"].astype(jnp.float16)
                 item["event_tokens"] = enc["event_tokens"].astype(jnp.int8)
@@ -609,9 +631,61 @@ def build_phase1_selfplay_rollout_fn(
 
         (final_st, final_k), traj = jax.lax.scan(_scan_step, (env_state, rng_key), None, length=t_steps)
 
-        # Continue a copy of each trajectory until EVERY seat has either a next
-        # real decision or a true terminal return. Inactive players are never
-        # encoded as if it were their turn, and MacroPhi is never a tail value.
+        if rollout_cfg.defer_teacher:
+            # Restore exact cached activation shapes, evaluate only critic modules
+            # in large batches, and discard caches for ordinary validation calls.
+            batch = 512
+            n = t_steps * e_size
+            padded = ((n + batch - 1) // batch) * batch
+            cache_keys = (
+                "critic_student_input",
+                "critic_h_pub",
+                "critic_h_spatial",
+                "critic_public_spatial",
+                "priv_opp_hands",
+                "priv_opp_red",
+                "priv_live_wall",
+                "opp_meld_counts",
+            )
+            flat = {}
+            for key in cache_keys:
+                x = traj[key].reshape((n,) + traj[key].shape[2:])
+                flat[key] = jnp.pad(x, [(0, padded - n)] + [(0, 0)] * (x.ndim - 1)).reshape(
+                    (padded // batch, batch) + x.shape[1:]
+                )
+
+            def _critic_batch(_, x):
+                out = model.apply(
+                    model_params,
+                    student_input=x["critic_student_input"],
+                    h_pub=x["critic_h_pub"],
+                    h_spatial=x["critic_h_spatial"],
+                    public_spatial=x["critic_public_spatial"],
+                    priv_opp_hands=x["priv_opp_hands"],
+                    priv_opp_red=x["priv_opp_red"],
+                    priv_live_wall=x["priv_live_wall"],
+                    method=model.critic_from_cache,
+                )
+                counts = jnp.sum(x["priv_opp_hands"], axis=-1).astype(jnp.int32)
+                flattened = counts.reshape(-1, 34)
+                normal = jax.vmap(lambda h: Shanten.normal(h) - 1)(flattened).reshape(-1, 3)
+                closed = jax.vmap(Shanten.number)(flattened).reshape(-1, 3)
+                tp = (jnp.where(x["opp_meld_counts"] > 0, normal, closed) == 0).astype(jnp.uint8)
+                return None, (jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1), tp)
+
+            _, (teacher_batches, tenpai_batches) = jax.lax.scan(_critic_batch, None, flat)
+            traj["teacher_prob"] = teacher_batches.reshape(-1, 4)[:n].reshape(t_steps, e_size, 4)
+            traj["opp_tenpai"] = tenpai_batches.reshape(-1, 3)[:n].reshape(t_steps, e_size, 3)
+        if not retain_critic_cache:
+            for key in list(traj):
+                if key.startswith("critic_"):
+                    del traj[key]
+            if not return_training_obs:
+                for key in ("priv_opp_hands", "priv_opp_red", "priv_live_wall", "opp_tenpai"):
+                    traj.pop(key, None)
+
+        # Tail continuation is used only by truncated-rollout callers. Complete
+        # training games and independent validation need no critic bootstrap.
         def _tail_cond(carry):
             _, _, _, _, known, steps = carry
             return jnp.any(~known) & (steps < rollout_cfg.bootstrap_max_steps)
@@ -765,6 +839,7 @@ def run_rollout_with_oom_fallback(
     rollout_steps: Optional[int] = None,
     seed: int = 0,
     verbose: bool = True,
+    complete_games: bool = False,
 ) -> Tuple[int, Any, jax.Array, Callable]:
     """Initialize envs + compile selfplay rollout, halving `num_envs` on TPU compile OOM."""
     env = mahjax.make(
@@ -788,13 +863,15 @@ def run_rollout_with_oom_fallback(
             macro_phi_cfg,
             num_envs=e_cur,
             rollout_steps=t_steps,
-            return_training_obs=True,
+            return_training_obs=not complete_games,
+            auto_reset=not complete_games,
+            retain_critic_cache=complete_games,
         )
         try:
             # Trigger compilation once cleanly
             test_st, test_k, _ = rollout_fn(env_state, rng, model_params, macro_phi_params)
             jax.block_until_ready(test_k)
-            return e_cur, test_st, test_k, rollout_fn
+            return e_cur, env_state if complete_games else test_st, rng if complete_games else test_k, rollout_fn
         except Exception as exc:
             if not _is_compile_oom(exc) or e_cur <= 1:
                 raise
@@ -824,13 +901,18 @@ def benchmark_rollout_and_opponent_swap(
     """Measure Gate 1 steady-state rollout SPS and PyTree opponent-swap overhead."""
     t_steps = int(rollout_cfg.rollout_steps)
     # 1. Steady-state selfplay throughput (already compiled by caller)
+    # When the kernel holds completed lanes, count only the decisions that were
+    # actually advanced. A terminal padded lane cannot inflate throughput.
     st, k = env_state, rng_key
-    t0 = time.perf_counter()
+    elapsed_sp, total_env_steps = 0.0, 0
     for _ in range(max(1, int(n_timed_iters))):
+        start = time.perf_counter()
         st, k, traj = selfplay_rollout_fn(st, k, model_params, macro_phi_params)
-        jax.block_until_ready(traj["teacher_prob"])
-    elapsed_sp = max(time.perf_counter() - t0, 1e-6)
-    total_env_steps = max(1, int(n_timed_iters)) * int(num_envs) * t_steps
+        jax.block_until_ready((st, k, traj))
+        duration = time.perf_counter() - start
+        steps = int(jax.device_get(jnp.sum(traj["valid_step"])))
+        elapsed_sp += duration
+        total_env_steps += steps
     rollout_sps = float(total_env_steps / elapsed_sp)
 
     # 2. Zero-recompile PyTree opponent-swap check (short T for fast overhead check)

@@ -587,6 +587,7 @@ def encode_public_obs(state: State) -> Dict[str, jnp.ndarray]:
 def encode_priv_and_belief_targets(
     state: State,
     visible_counts: jnp.ndarray | None = None,
+    compute_tenpai: bool = True,
 ) -> Dict[str, jnp.ndarray]:
     """Encode Teacher-only `priv_obs` and exact physically conserved Belief targets.
 
@@ -603,9 +604,9 @@ def encode_priv_and_belief_targets(
     opp_hand_counts = clean_state.players.hand[others].astype(jnp.int32)
     opp_hand_thermo = jnp.transpose(_thermometer_4(opp_hand_counts), (0, 2, 1))  # (3, 34, 4)
 
-    opp_red_flags = (
-        clean_state.players.hand_with_red[others][:, NUM_TILES:NUM_TILE_TYPES_WITH_RED] > 0
-    ).astype(jnp.float32)
+    opp_red_flags = (clean_state.players.hand_with_red[others][:, NUM_TILES:NUM_TILE_TYPES_WITH_RED] > 0).astype(
+        jnp.float32
+    )
     opp_red = (
         jnp.zeros((3, NUM_TILES), dtype=jnp.float32)
         .at[:, jnp.asarray(RED_FIVE_TILE_TYPES, dtype=jnp.int32)]
@@ -634,11 +635,14 @@ def encode_priv_and_belief_targets(
 
     # Open hands cannot be seven-pairs / thirteen-orphans, so evaluating the
     # standard form alone avoids false tenpai positives from those yaku.
-    opp_has_meld = jnp.any(~Meld.is_empty(clean_state.players.melds[others]), axis=1)
-    opp_shanten_std = jax.vmap(lambda h: Shanten.normal(h) - 1)(opp_hand_counts)
-    opp_shanten_closed = jax.vmap(Shanten.number)(opp_hand_counts)
-    opp_shanten = jnp.where(opp_has_meld, opp_shanten_std, opp_shanten_closed)
-    opp_tenpai = (opp_shanten == 0).astype(jnp.uint8)
+    if compute_tenpai:
+        opp_has_meld = jnp.any(~Meld.is_empty(clean_state.players.melds[others]), axis=1)
+        opp_shanten_std = jax.vmap(lambda h: Shanten.normal(h) - 1)(opp_hand_counts)
+        opp_shanten_closed = jax.vmap(Shanten.number)(opp_hand_counts)
+        opp_shanten = jnp.where(opp_has_meld, opp_shanten_std, opp_shanten_closed)
+        opp_tenpai = (opp_shanten == 0).astype(jnp.uint8)
+    else:
+        opp_tenpai = jnp.zeros((3,), jnp.uint8)  # rollout computes exact labels in batched post-processing
     opp_hand_sizes = jnp.sum(opp_hand_counts, axis=-1).astype(jnp.uint8)
 
     return {
@@ -651,10 +655,10 @@ def encode_priv_and_belief_targets(
     }
 
 
-def encode_full_phase0_step(state: State) -> Dict[str, jnp.ndarray]:
+def encode_full_phase0_step(state: State, compute_tenpai: bool = True) -> Dict[str, jnp.ndarray]:
     """Encode all public + privileged + belief-label tensors for a single `EnvState`."""
     pub = encode_public_obs(state)
-    priv = encode_priv_and_belief_targets(state, visible_counts=pub["visible_counts"])
+    priv = encode_priv_and_belief_targets(state, visible_counts=pub["visible_counts"], compute_tenpai=compute_tenpai)
     out = dict(pub)
     out.update(priv)
     return out

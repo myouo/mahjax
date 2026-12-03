@@ -58,6 +58,13 @@ from ach.phase1_rollout import (
     evaluate_sparse_gae_probe,
     run_rollout_with_oom_fallback,
 )
+from ach.phase1_targets import (
+    CRITIC_CACHE_KEYS,
+    CriticReservoir,
+    complete_rank_labels,
+    complete_value_targets,
+    cross_game_macro_probe,
+)
 from mahjax.mahjong_4p.constants import NUM_PLAYERS
 from mahjong_rl.features.obs_2d import clean_auto_reset_state
 from mahjong_rl.models.precision import assert_fp32_params
@@ -179,14 +186,14 @@ def build_phase1_optimizer(
 
 def compute_phase1_critic_loss(
     out: Dict[str, jnp.ndarray],
-    p_target: jnp.ndarray,  # [B, 4] Simplex TD(lambda) targets
+    p_target: jnp.ndarray,  # [B, 4] complete-hanchan rank targets
     opp_tenpai: jnp.ndarray,  # [B, 3] binary auxiliary target for Teacher PrivObsEncoder
     cfg: WarmupTrainConfig,
     sample_weight: jnp.ndarray | None = None,
 ) -> Tuple[jnp.ndarray, Dict[str, jnp.ndarray]]:
     """Phase 1 Dual Critic loss in strictly fp32 (`docs/ach_arch_phase1.md` Section 4.3).
 
-    L_P1 = CE(p_tea, p_targ) + 0.35 * CE(p_stu, p_targ) + 0.65 * CE(p_stu, sg(p_tea))
+    L_P1 = CE(p_tea, p_targ) + 0.75 * CE(p_stu, p_targ) + 0.25 * CE(p_stu, sg(p_tea))
            + w_tenpai * BCE(teacher_tenpai, opp_tenpai)
     """
     targ = jax.lax.stop_gradient(p_target.astype(jnp.float32))
@@ -378,7 +385,9 @@ def evaluate_online_dual_critic_and_gae(
     round_num = np.asarray(jax.device_get(val_rollout["round_num"]), dtype=np.int32)
 
     actor_rank, completed = _propagate_online_final_ranks_4seat(cp, fr_all_oh, done_han)
-    valid = np.asarray(jax.device_get(val_rollout.get("valid_step", jnp.ones_like(val_rollout["done_hanchan"]))), bool)
+    valid = np.array(
+        jax.device_get(val_rollout.get("valid_step", jnp.ones_like(val_rollout["done_hanchan"]))), bool, copy=True
+    )
     valid &= np.asarray(jax.device_get(val_rollout.get("nontrivial", jnp.ones_like(val_rollout["done_hanchan"]))), bool)
     completed &= valid
     n_completed = int(np.sum(completed))
@@ -527,7 +536,10 @@ def check_phase1_pass_gates(
     upper("macro_phi_ece", "D3", gate_cfg.max_macro_phi_ece)
     upper("macro_phi_perm_err", "D3", gate_cfg.max_macro_phi_perm_err)
     upper("macro_online_residual", "D3", gate_cfg.max_macro_online_residual)
-    upper("rb_brier_regression", "D3", gate_cfg.max_rb_brier_regression)
+    # Mixture targets contain their realized label: their in-sample Brier is
+    # diagnostic only. Score the macro prediction on independent hanchans.
+    upper("macro_cross_game_brier_regression", "D3", gate_cfg.max_rb_brier_regression)
+    lower("macro_cross_game_pairs", "D3", 32)
     lower("val_completed_hanchans", "D4", gate_cfg.min_val_hanchans)
     for name in ("val_timed_out_games", "val_truncated_games"):
         upper(name, "D4", 0)
@@ -622,13 +634,16 @@ def _params_digest(params: Any) -> str:
     return h.hexdigest()
 
 
-def collect_complete_validation(model_cfg, params, macro_params, macro_cfg, cfg, *, seed=None):
+def collect_complete_validation(
+    model_cfg, params, macro_params, macro_cfg, cfg, *, seed=None, retain_training_cache=False, num_games=None
+):
     """Fixed independent games, each played from East-1 to its true terminal state.
 
     Completed lanes are held (never reset), so no short-game selection bias is
     introduced. Only compact probabilities and metadata are retained on the host.
     """
-    e_size = min(cfg.rollout.num_envs, cfg.warmup.val_num_games)
+    games = cfg.warmup.val_num_games if num_games is None else num_games
+    e_size = min(cfg.rollout.num_envs, games)
     t_steps = cfg.warmup.val_rollout_steps
     fn = build_phase1_selfplay_rollout_fn(
         model_cfg,
@@ -638,6 +653,7 @@ def collect_complete_validation(model_cfg, params, macro_params, macro_cfg, cfg,
         rollout_steps=t_steps,
         return_training_obs=False,
         auto_reset=False,
+        retain_critic_cache=retain_training_cache,
     )
     env = mahjax.make(
         "red_4p",
@@ -647,20 +663,32 @@ def collect_complete_validation(model_cfg, params, macro_params, macro_cfg, cfg,
         auto_skip_forced=cfg.rollout.auto_skip_forced,
     )
     root = jax.random.PRNGKey(cfg.warmup.val_seed if seed is None else seed)
+    reservoir = (
+        CriticReservoir(
+            cfg.rollout.num_envs * cfg.rollout.rollout_steps * cfg.rollout.chunks_per_update,
+            cfg.warmup.val_seed if seed is None else seed,
+        )
+        if retain_training_cache
+        else None
+    )
     chunks = []
     timed_out = 0
-    for start in range(0, cfg.warmup.val_num_games, e_size):
+    for start in range(0, games, e_size):
         root, ki, kr = jax.random.split(root, 3)
         st = jax.jit(jax.vmap(env.init))(jax.random.split(ki, e_size))
         initial = jax.vmap(encode_full_phase0_step)(st)
         initial["spatial_obs"] = initial["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
         parts = []
-        for _ in range(0, cfg.warmup.val_max_steps, t_steps):
+        n_actual = min(e_size, games - start)
+        for step_start in range(0, cfg.warmup.val_max_steps, t_steps):
             st, kr, traj = fn(st, kr, params, macro_params)
-            parts.append(jax.device_get(traj))
+            host = jax.device_get(traj)
+            if reservoir is not None:
+                reservoir.add(host, step_start, start, n_actual)
+                host = {k: v for k, v in host.items() if k not in CRITIC_CACHE_KEYS}
+            parts.append(host)
             if bool(jnp.all(st.terminated | st.truncated)):
                 break
-        n_actual = min(e_size, cfg.warmup.val_num_games - start)
         timed_out += int(np.sum(~np.asarray((st.terminated | st.truncated)[:n_actual])))
         merged = {
             k: np.concatenate([a[k] for a in parts], axis=0)[:, :n_actual]
@@ -688,6 +716,11 @@ def collect_complete_validation(model_cfg, params, macro_params, macro_cfg, cfg,
     # Correct sentinel for padded deal-in events; 0 would falsely tag seat 0.
     result["deal_in_seat"] = np.where(result["valid_step"], result["deal_in_seat"], -1)
     result["timed_out_games"] = timed_out
+    if reservoir is not None:
+        arrays, times, game_ids = reservoir.sample()
+        result["training_cache"] = arrays
+        result["training_times"] = times
+        result["training_games"] = game_ids
     return result
 
 
@@ -767,6 +800,11 @@ def compare_critic_validation(current, baseline, macro_params, macro_cfg, warmup
     out["rb_brier_regression"] = float(np.mean(brier_delta[mask])) if mask.any() else float("nan")
     out["rb_target_variance"] = float(np.var(with_rb[mask], axis=0).mean()) if mask.any() else float("nan")
     out["no_rb_target_variance"] = float(np.var(without_rb[mask], axis=0).mean()) if mask.any() else float("nan")
+    probe_input = dict(current, macro_params=macro_params, macro_config=macro_cfg)
+    if current.get("timed_out_games", 0) or np.any(current.get("truncated", False)):
+        out.update(macro_cross_game_brier_regression=float("nan"), macro_cross_game_pairs=0.0)
+    else:
+        out.update(cross_game_macro_probe(probe_input))
     return out
 
 
@@ -804,6 +842,13 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
     history_path = bundle_dir / "phase1_history.json"
     ready_path = bundle_dir / "phase1_ready.pkl"
     manifest_path = bundle_dir / "phase1_manifest.json"
+    if resume and ckpt_path.is_file():
+        with ckpt_path.open("rb") as f:
+            resume_header = pickle.load(f)
+        if resume_header.get("format_version") != 3:
+            raise ValueError(
+                "Existing checkpoint uses the previous target protocol; keep it and use a new output/HF run"
+            )
     # Revalidation must finish before this run can advertise readiness again.
     ready_path.unlink(missing_ok=True)
     (bundle_dir / "ema_params.msgpack").unlink(missing_ok=True)
@@ -927,7 +972,7 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
     _save_json_atomic(signature_path, {"signature": signature, "source_digest": source_digest})
 
     # ------------------------------------------------------------------
-    # Stage 3: Gate 1B — Pure-JAX Rollout Compile, SPS & PyTree Swap
+    # Stage 3: Gate 1B — benchmark the SAME complete-game kernel used in training.
     # ------------------------------------------------------------------
     actual_num_envs, env_state, rollout_rng, rollout_fn = run_rollout_with_oom_fallback(
         model_cfg=model_cfg,
@@ -937,6 +982,7 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
         macro_phi_params=macro_phi_params,
         seed=cfg.rollout.seed,
         verbose=verbose,
+        complete_games=True,
     )
     bench_metrics = benchmark_rollout_and_opponent_swap(
         model_cfg=model_cfg,
@@ -952,6 +998,21 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
         verbose=verbose,
     )
     all_metrics.update(bench_metrics)
+    if (
+        cfg.gate.production
+        and cfg.gate.enforce_tpu_speed_gates
+        and bench_metrics["rollout_sps"] < cfg.gate.min_rollout_sps
+    ):
+        _save_json_atomic(
+            manifest_path,
+            {
+                "gate_passed": False,
+                "stage": "rollout_benchmark",
+                "failed_checks": ["rollout_sps"],
+                "metrics": all_metrics,
+            },
+        )
+        raise ValueError("Rollout throughput is below the production gate; no expensive warmup was started")
 
     # ------------------------------------------------------------------
     # Stage 4: Gate 2 — Persisted Wall Pool & 128 x 4 Duplicate Self-Check
@@ -1009,8 +1070,8 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
     if resume and ckpt_path.is_file():
         with open(ckpt_path, "rb") as f:
             ck = pickle.load(f)
-        if ck.get("format_version") != 2 or ck.get("signature") != signature:
-            raise ValueError("Checkpoint lacks compatible exact-resume state")
+        if ck.get("format_version") != 3 or ck.get("signature") != signature:
+            raise ValueError("Checkpoint uses an older value-target protocol; preserve it and start a new Phase 1 run")
         if ck["num_envs"] != actual_num_envs:
             raise ValueError("Exact resume requires the checkpoint's environment count")
         env_state = jax.tree_util.tree_map(jnp.asarray, ck["env_state"])
@@ -1025,125 +1086,118 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
                 flush=True,
             )
 
-    num_chunks = max(1, int(cfg.rollout.chunks_per_update))
     t_steps = int(cfg.rollout.rollout_steps)
-    total_samples = num_chunks * t_steps * actual_num_envs
-    num_mb = max(1, min(int(w_cfg.num_minibatches), total_samples))
-    while total_samples % num_mb != 0 and num_mb > 1:
-        num_mb -= 1
-    mb_size = total_samples // num_mb
-    upd_epochs = max(1, int(w_cfg.update_epochs))
+    num_mb = int(w_cfg.num_minibatches)
+    upd_epochs = int(w_cfg.update_epochs)
 
     @jax.jit
-    def _compute_targets(traj: Dict[str, jnp.ndarray]) -> jnp.ndarray:
-        alpha_rb = compute_alpha_rb(
-            traj["round_num"],
-            alpha_east=w_cfg.alpha_rb_east,
-            alpha_south13=w_cfg.alpha_rb_south13,
-            alpha_south4=w_cfg.alpha_rb_south4,
-        )
-        return compute_simplex_td_lambda_targets_4seat(
-            teacher_prob=traj["teacher_prob"],
-            current_player=traj["current_player"],
-            final_rank_all_oh=traj["final_rank_all_oh"],
-            macro_phi_all=traj["macro_phi_all"],
-            done_hanchan=traj["done_hanchan"],
-            done_kyoku=traj["done_kyoku"],
-            alpha_rb=alpha_rb,
-            last_prob_all=traj["last_teacher_prob_all"],
-            lambda_v=w_cfg.lambda_v,
-            decision_mask=traj["valid_step"] & traj["nontrivial"],
-        )
+    def _warmup_update_epochs(cur_params, cur_opt, dataset, perm_key):
+        n = dataset["p_target"].shape[0]
+        batch_size = n // num_mb
 
-    @jax.jit
-    def _warmup_update_epochs(
-        cur_params: Any,
-        cur_opt: Any,
-        dataset: Dict[str, jnp.ndarray],
-        perm_key: jax.Array,
-    ) -> Tuple[Any, Any, Dict[str, jnp.ndarray]]:
         def _one_epoch(carry, ep_key):
             p, o = carry
-            perm = jax.random.permutation(ep_key, total_samples)
-            mb_idx = perm.reshape((num_mb, mb_size))
+            indices = jax.random.permutation(ep_key, n).reshape(num_mb, batch_size)
 
-            def _one_mb(mb_carry, idx):
-                mp, mo = mb_carry
-                sp = dataset["spatial_obs"][idx].astype(jnp.float32)
-                ev = dataset["event_tokens"][idx]
-                em = dataset["event_mask"][idx]
-                oh = dataset["priv_opp_hands"][idx].astype(jnp.float32)
-                or_ = dataset["priv_opp_red"][idx].astype(jnp.float32)
-                lw = dataset["priv_live_wall"][idx].astype(jnp.float32)
-                tp = dataset["opp_tenpai"][idx]
-                pt = dataset["p_target"][idx]
+            def _one_mb(carry, idx):
+                mp, mo = carry
 
                 def _loss_fn(p_in):
                     out = model.apply(
                         p_in,
-                        spatial_obs=sp,
-                        event_tokens=ev,
-                        event_mask=em,
-                        priv_opp_hands=oh,
-                        priv_opp_red=or_,
-                        priv_live_wall=lw,
-                        freeze_backbone=True,
+                        student_input=dataset["critic_student_input"][idx],
+                        h_pub=dataset["critic_h_pub"][idx],
+                        h_spatial=dataset["critic_h_spatial"][idx],
+                        public_spatial=dataset["critic_public_spatial"][idx],
+                        priv_opp_hands=dataset["priv_opp_hands"][idx],
+                        priv_opp_red=dataset["priv_opp_red"][idx],
+                        priv_live_wall=dataset["priv_live_wall"][idx],
+                        method=model.critic_from_cache,
                     )
-                    return compute_phase1_critic_loss(out, pt, tp, w_cfg, dataset["sample_weight"][idx])
+                    return compute_phase1_critic_loss(
+                        out, dataset["p_target"][idx], dataset["opp_tenpai"][idx], w_cfg, dataset["sample_weight"][idx]
+                    )
 
-                (loss_val, m), grads = jax.value_and_grad(_loss_fn, has_aux=True)(mp)
-                g_norm = optax.tree.norm(grads)
+                (_, m), grads = jax.value_and_grad(_loss_fn, has_aux=True)(mp)
                 updates, new_o = tx.update(grads, mo, mp)
-                new_p = optax.apply_updates(mp, updates)
-                m = dict(m)
-                m["grad_norm"] = g_norm
-                return (new_p, new_o), m
+                m = dict(m, grad_norm=optax.tree.norm(grads))
+                return (optax.apply_updates(mp, updates), new_o), m
 
-            (p, o), mb_m = jax.lax.scan(_one_mb, (p, o), mb_idx)
-            ep_m = jax.tree_util.tree_map(jnp.mean, mb_m)
-            return (p, o), ep_m
+            (p, o), m = jax.lax.scan(_one_mb, (p, o), indices)
+            return (p, o), jax.tree_util.tree_map(jnp.mean, m)
 
-        ep_keys = jax.random.split(perm_key, upd_epochs)
-        (new_p, new_o), ep_ms = jax.lax.scan(_one_epoch, (cur_params, cur_opt), ep_keys)
-        return new_p, new_o, jax.tree_util.tree_map(jnp.mean, ep_ms)
+        (p, o), m = jax.lax.scan(_one_epoch, (cur_params, cur_opt), jax.random.split(perm_key, upd_epochs))
+        return p, o, jax.tree_util.tree_map(jnp.mean, m)
+
+    def _dataset(traj):
+        targets = complete_value_targets(
+            traj,
+            alpha_scale=1.0,
+            terminal_weight=w_cfg.terminal_target_weight,
+            alpha_east=w_cfg.alpha_rb_east,
+            alpha_south13=w_cfg.alpha_rb_south13,
+        )
+        times, games = traj["training_times"], traj["training_games"]
+        n = len(times)
+        if not n:
+            raise ValueError("No genuine decisions in complete-game training batch")
+        # Keep the update signature constant even when shorter complete games
+        # provide fewer decisions. Otherwise every update can recompile on TPU.
+        capacity = actual_num_envs * t_steps * cfg.rollout.chunks_per_update
+        padded = ((capacity + num_mb - 1) // num_mb) * num_mb
+        if n > padded:
+            raise ValueError("Training reservoir exceeds the configured static capacity")
+        indices = np.pad(np.arange(n), (0, padded - n), mode="edge")
+        keys = (
+            "critic_student_input",
+            "critic_h_pub",
+            "critic_h_spatial",
+            "critic_public_spatial",
+            "priv_opp_hands",
+            "priv_opp_red",
+            "priv_live_wall",
+            "opp_tenpai",
+        )
+        ds = {
+            k: jnp.asarray(traj["training_cache"][k] if padded == n else traj["training_cache"][k][indices])
+            for k in keys
+        }
+        ds["p_target"] = jnp.asarray(targets[times, games][indices])
+        ds["sample_weight"] = jnp.asarray(np.arange(padded) < n)
+        return ds, n
 
     train_rng = jnp.asarray(ck["train_rng"]) if start_update else jax.random.PRNGKey(int(w_cfg.seed) + 10_000)
     best_path = bundle_dir / "best_critic.pkl"
     best_score = float(ck.get("best_score", float("inf"))) if start_update else float("inf")
-    baseline_val = None
+    selection_baseline = None
+    selection_cfg = replace(cfg, warmup=replace(w_cfg, val_num_games=w_cfg.selection_num_games))
     final_update = (
         int(w_cfg.num_updates) if stop_after_updates is None else min(int(w_cfg.num_updates), stop_after_updates)
     )
     for upd in range(start_update + 1, final_update + 1):
         t_u0 = time.perf_counter()
-        chunk_batches = []
-        hanchans_done = 0
-        for _ in range(num_chunks):
-            env_state, rollout_rng, traj = rollout_fn(env_state, rollout_rng, params, macro_phi_params)
-            if not bool(traj["bootstrap_valid"]) or bool(jnp.any(traj["truncated"])):
-                raise ValueError("Rollout has invalid truncation/bootstrap; no critic update applied")
-            p_targ = _compute_targets(traj)  # (T, E, 4)
-            hanchans_done += int(jax.device_get(jnp.sum(traj["done_hanchan"])))
-            chunk_batches.append(
-                {
-                    "spatial_obs": traj["spatial_obs"].reshape((-1,) + traj["spatial_obs"].shape[2:]),
-                    "event_tokens": traj["event_tokens"].reshape((-1,) + traj["event_tokens"].shape[2:]),
-                    "event_mask": traj["event_mask"].reshape((-1,) + traj["event_mask"].shape[2:]),
-                    "priv_opp_hands": traj["priv_opp_hands"].reshape((-1,) + traj["priv_opp_hands"].shape[2:]),
-                    "priv_opp_red": traj["priv_opp_red"].reshape((-1,) + traj["priv_opp_red"].shape[2:]),
-                    "priv_live_wall": traj["priv_live_wall"].reshape((-1,) + traj["priv_live_wall"].shape[2:]),
-                    "opp_tenpai": traj["opp_tenpai"].reshape((-1,) + traj["opp_tenpai"].shape[2:]),
-                    "p_target": p_targ.reshape((-1, NUM_PLAYERS)),
-                    "sample_weight": (traj["valid_step"] & traj["nontrivial"]).reshape(-1),
-                }
-            )
-
-        dataset = (
-            chunk_batches[0]
-            if len(chunk_batches) == 1
-            else {k: jnp.concatenate([cb[k] for cb in chunk_batches], axis=0) for k in chunk_batches[0]}
+        train_rng, games_key, perm_k = jax.random.split(train_rng, 3)
+        # Data RNG belongs to the checkpoint: changing critic weights never
+        # changes the frozen policy's environment trajectory.
+        game_seed = int(jax.random.randint(games_key, (), 0, 2**30))
+        train_cfg = replace(
+            cfg,
+            rollout=replace(cfg.rollout, num_envs=actual_num_envs),
+            warmup=replace(w_cfg, val_rollout_steps=t_steps, val_max_steps=w_cfg.complete_game_max_steps),
         )
-        train_rng, perm_k = jax.random.split(train_rng)
+        traj = collect_complete_validation(
+            model_cfg,
+            params,
+            macro_phi_params,
+            loaded_mp_cfg,
+            train_cfg,
+            seed=game_seed,
+            retain_training_cache=True,
+            num_games=w_cfg.train_hanchans_per_update,
+        )
+        complete_rank_labels(traj)  # Never fabricate terminal ranks, even for smoke tests.
+        hanchans_done = int(np.sum(traj["done_hanchan"]))
+        dataset, total_samples = _dataset(traj)
         params, opt_state, step_m = _warmup_update_epochs(params, opt_state, dataset, perm_k)
         step_m_host = {k: float(v) for k, v in jax.device_get(step_m).items()}
         dt = max(time.perf_counter() - t_u0, 1e-6)
@@ -1165,25 +1219,47 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             "valid_decisions": float(jax.device_get(jnp.sum(dataset["sample_weight"]))),
         }
         history.append(rec)
+        # Reservoir activations occupy several GB at production width. Do not
+        # retain the previous host trajectory while collecting the next update.
+        del traj, dataset
         drift = measure_frozen_param_drift(ref_params, params)
         if drift["policy_max_drift"] != 0.0 or not np.isfinite(step_m_host["total_loss"]):
             raise ValueError("Phase 1 frozen parameters drifted or loss became nonfinite")
         if (
             cfg.gate.production
             and w_cfg.validate_every > 0
-            and (upd % w_cfg.validate_every == 0 or upd == w_cfg.num_updates)
+            and (upd == 1 or upd % w_cfg.validate_every == 0 or upd == w_cfg.num_updates)
         ):
             selection = collect_complete_validation(
-                model_cfg, params, macro_phi_params, loaded_mp_cfg, cfg, seed=w_cfg.val_seed + 1
+                model_cfg, params, macro_phi_params, loaded_mp_cfg, selection_cfg, seed=w_cfg.val_seed + 1
             )
             sm = evaluate_online_dual_critic_and_gae(model_cfg, params, ref_params, selection, w_cfg)
-            score = sm["val_student_rank_ce"] + sm["val_teacher_rank_ce"]
-            if sm["val_timed_out_games"] == 0 and np.isfinite(score) and score < best_score:
+            if selection_baseline is None:
+                selection_baseline = collect_complete_validation(
+                    model_cfg, ref_params, macro_phi_params, loaded_mp_cfg, selection_cfg, seed=w_cfg.val_seed + 1
+                )
+            paired = compare_critic_validation(selection, selection_baseline, macro_phi_params, loaded_mp_cfg, w_cfg)
+            score = sm["val_student_rank_ce"]
+            if (
+                sm["val_timed_out_games"] == 0
+                and np.isfinite(score)
+                and score < best_score
+                and paired["student_ce_improvement"] > 0
+                and paired["teacher_ce_improvement"] >= 0
+            ):
                 best_score = score
                 _save_pickle_atomic(
                     best_path, {"params": jax.device_get(params), "score": score, "update": upd, "signature": signature}
                 )
-            rec["selection_critic_ce"] = float(score)
+            rec["selection_student_ce"] = float(score)
+            rec["selection_student_improvement"] = paired["student_ce_improvement"]
+            if verbose:
+                print(
+                    f"[Phase1:Selection {upd}] student_ce={score:.6f} "
+                    f"improvement={paired['student_ce_improvement']:+.6f} "
+                    f"ci_low={paired['student_ce_improvement_ci_low']:+.6f}",
+                    flush=True,
+                )
 
         if verbose and (upd == 1 or upd % max(1, int(w_cfg.log_every)) == 0 or upd == int(w_cfg.num_updates)):
             print(
@@ -1199,7 +1275,7 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             _save_pickle_atomic(
                 ckpt_path,
                 {
-                    "format_version": 2,
+                    "format_version": 3,
                     "signature": signature,
                     "num_envs": actual_num_envs,
                     "env_state": jax.device_get(env_state),

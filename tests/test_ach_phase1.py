@@ -405,7 +405,7 @@ def test_phase1_end_to_end_tiny_and_resume(tmp_path: Path):
 
     with (out_dir / "phase1_checkpoint.pkl").open("rb") as f:
         checkpoint = pickle.load(f)
-    assert checkpoint["format_version"] == 2
+    assert checkpoint["format_version"] == 3
     assert {"env_state", "rollout_rng", "train_rng", "signature"} <= checkpoint.keys()
 
     # Resume when already at num_updates should reuse macro_phi & checkpoint without error
@@ -506,7 +506,8 @@ def test_phase1_pass_gate_logic_and_notebook_structure():
             "macro_phi_source_backed": 1,
             "macro_phi_south4_samples": 1000,
             "macro_online_residual": 0.01,
-            "rb_brier_regression": 0.001,
+            "macro_cross_game_brier_regression": -0.01,
+            "macro_cross_game_pairs": 256,
             "val_completed_hanchans": 128,
             "val_timed_out_games": 0,
             "val_truncated_games": 0,
@@ -658,6 +659,13 @@ def test_rollout_bootstraps_all_seats_without_macro_tail():
     rollout = build_phase1_selfplay_rollout_fn(model_cfg, cfg.rollout, cfg.macro_phi)
     _, _, a = rollout(states, jax.random.PRNGKey(9), params, macro_a)
     _, _, b = rollout(states, jax.random.PRNGKey(9), params, macro_b)
+    direct = build_phase1_selfplay_rollout_fn(
+        model_cfg, replace(cfg.rollout, defer_teacher=False), cfg.macro_phi
+    )
+    _, _, original = direct(states, jax.random.PRNGKey(9), params, macro_a)
+    np.testing.assert_array_equal(a["action"], original["action"])
+    np.testing.assert_array_equal(a["opp_tenpai"], original["opp_tenpai"])
+    np.testing.assert_allclose(a["teacher_prob"], original["teacher_prob"], atol=2e-6, rtol=1e-5)
     assert bool(a["bootstrap_valid"])
     for head in ("teacher", "student"):
         np.testing.assert_array_equal(a[f"last_{head}_prob_all"], b[f"last_{head}_prob_all"])
@@ -691,6 +699,9 @@ def test_full_validation_holds_completed_lanes():
     )
     assert np.all(completed[rollout["valid_step"]])
     assert np.all((rank[rollout["valid_step"]] >= 0) & (rank[rollout["valid_step"]] < 4))
+    before_valid = rollout["valid_step"].copy()
+    trainer.evaluate_online_dual_critic_and_gae(model_cfg, params, params, rollout, cfg.warmup)
+    np.testing.assert_array_equal(rollout["valid_step"], before_valid)
     metrics = trainer.compare_critic_validation(rollout, rollout, macro, cfg.macro_phi)
     assert metrics["student_ce_improvement"] == 0
     assert metrics["teacher_ce_improvement"] == 0
@@ -798,7 +809,224 @@ def test_macro_cache_upgrade_only_before_critic_updates(tmp_path, monkeypatch):
         trainer.train_phase1(p0, [], [], out, cfg, run_dup_eval=False, verbose=False)
     assert calls == ["rebuild"]
     assert json.loads((out / "macro_phi_provenance.json").read_text())["config"] == asdict(cfg.macro_phi)
-    (out / "phase1_checkpoint.pkl").write_bytes(b"existing-critic-state")
+    (out / "phase1_checkpoint.pkl").write_bytes(pickle.dumps({"format_version": 3}))
     with pytest.raises(ValueError, match="changed after critic updates"):
         trainer.train_phase1(p0, [], [], out, cfg, run_dup_eval=False, verbose=False)
     assert calls == ["rebuild"]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_cached_critics_match_full_forward_and_gradients(dtype):
+    cfg = replace(Phase0Config.tiny().model, compute_dtype=dtype)
+    model = SovereignNextNet(cfg)
+    params = init_sovereign_next_params(jax.random.PRNGKey(72), cfg)
+    inputs = dict(
+        spatial_obs=jax.random.normal(jax.random.PRNGKey(73), (2, 34, 104)),
+        event_tokens=jnp.zeros((2, 120, 6), jnp.int8),
+        event_mask=jnp.ones((2, 120), bool),
+        priv_opp_hands=jnp.ones((2, 3, 34, 4)),
+        priv_opp_red=jnp.zeros((2, 3, 34, 1)),
+        priv_live_wall=jnp.ones((2, 34, 4)),
+    )
+    out = model.apply(params, **inputs, return_critic_cache=True, freeze_backbone=True)
+    cache = dict(
+        student_input=out["critic_student_input"],
+        h_pub=out["h_pub"],
+        h_spatial=out["critic_h_spatial"],
+        public_spatial=out["critic_public_spatial"],
+        **{k: inputs[k] for k in ("priv_opp_hands", "priv_opp_red", "priv_live_wall")},
+    )
+    cached = model.apply(params, **cache, method=model.critic_from_cache)
+    for key in cached:
+        np.testing.assert_allclose(cached[key], out[key], atol=2e-6, rtol=1e-6)
+
+    def loss(p, use_cache):
+        z = (
+            model.apply(p, **cache, method=model.critic_from_cache)
+            if use_cache
+            else model.apply(p, **inputs, freeze_backbone=True)
+        )
+        return jnp.sum(jax.nn.log_softmax(z["student_rank_logits"])[..., 0]) + jnp.sum(
+            jax.nn.log_softmax(z["teacher_rank_logits"])[..., 0]
+        )
+
+    a, b = jax.grad(loss)(params, True), jax.grad(loss)(params, False)
+    for x, y in zip(jax.tree_util.tree_leaves(a), jax.tree_util.tree_leaves(b)):
+        np.testing.assert_allclose(x, y, atol=3e-5, rtol=3e-4)
+
+
+def test_complete_targets_have_true_terminal_signal_and_mask_padding():
+    from ach.phase1_targets import CRITIC_CACHE_KEYS, CriticReservoir, complete_rank_labels, complete_value_targets
+
+    cp = np.array([[0], [1], [0], [0]], np.int8)
+    oh = np.tile(np.eye(4, dtype=np.uint8)[None, None], (4, 1, 1, 1))
+    traj = dict(
+        current_player=cp,
+        done_hanchan=np.array([[0], [0], [1], [0]], bool),
+        valid_step=np.array([[1], [1], [1], [0]], bool),
+        nontrivial=np.ones((4, 1), bool),
+        done_kyoku=np.array([[0], [1], [1], [0]], bool),
+        round_num=np.zeros((4, 1), np.int8),
+        macro_phi_all=np.full((4, 1, 4, 4), 0.25, np.float32),
+        final_rank_all_oh=oh,
+        timed_out_games=0,
+        truncated=np.zeros((4, 1), bool),
+    )
+    labels, valid = complete_rank_labels(traj)
+    targets = complete_value_targets(traj, alpha_scale=0, terminal_weight=0.75)
+    np.testing.assert_array_equal(targets[:3], np.eye(4)[[0, 1, 0]][:, None])
+    blend = complete_value_targets(traj, alpha_scale=1, terminal_weight=0.75)
+    np.testing.assert_allclose(blend[0, 0], 0.925 * np.eye(4)[0] + 0.075 * 0.25, atol=1e-7)
+    traj["timed_out_games"] = 1
+    with pytest.raises(ValueError, match="zero truncations"):
+        complete_rank_labels(traj)
+    traj["timed_out_games"] = 0
+    for key in CRITIC_CACHE_KEYS:
+        traj[key] = np.arange(4, dtype=np.float32)[:, None, None]
+    reservoir = CriticReservoir(2, 42)
+    reservoir.add(traj, 0, 0, 1)
+    arrays, times, games = reservoir.sample()
+    assert len(times) == 2 and np.all(times < 3)
+    for key in CRITIC_CACHE_KEYS:
+        np.testing.assert_array_equal(arrays[key][:, 0], times)
+
+
+def test_rb_in_sample_brier_is_not_a_generalization_gate():
+    # Exact calibrated macro on a random outcome still raises target-vs-own-label
+    # Brier. It must remain diagnostic, never a compulsory generalization test.
+    from ach.phase1_rollout import compute_simplex_td_lambda_targets_4seat
+
+    tea = jnp.full((2, 1, 4), 0.25)
+    args = dict(
+        teacher_prob=tea,
+        current_player=jnp.zeros((2, 1), int),
+        final_rank_all_oh=jnp.tile(jnp.eye(4)[None, None], (2, 1, 1, 1)),
+        macro_phi_all=jnp.full((2, 1, 4, 4), 0.25),
+        done_hanchan=jnp.array([[0], [1]], bool),
+        done_kyoku=jnp.ones((2, 1), bool),
+        last_prob_all=jnp.full((1, 4, 4), 0.25),
+        lambda_v=1.0,
+    )
+    a = compute_simplex_td_lambda_targets_4seat(**args, alpha_rb=jnp.array([[0.3], [0.0]]))
+    b = compute_simplex_td_lambda_targets_4seat(**args, alpha_rb=jnp.zeros((2, 1)))
+    truth = jnp.array([1.0, 0, 0, 0])
+    assert float(jnp.sum((a[0, 0] - truth) ** 2)) > float(jnp.sum((b[0, 0] - truth) ** 2))
+
+
+def test_macro_cross_game_probe_rejects_miscalibration_without_using_target_labels(monkeypatch):
+    import ach.phase1_macro_phi as macro
+    from ach.phase1_targets import cross_game_macro_probe
+
+    e = 128
+    rank = (np.arange(e)[:, None] + np.arange(4)[None, :]) % 4
+    trajectory = dict(
+        current_player=np.zeros((1, e), np.int8),
+        done_hanchan=np.ones((1, e), bool),
+        valid_step=np.ones((1, e), bool),
+        opening_step=np.ones((1, e), bool),
+        final_rank_all_oh=np.eye(4)[rank][None],
+        macro_table_before=np.zeros((1, e, 4, 12)),
+        macro_params={},
+        macro_config=MacroPhiConfig(),
+        timed_out_games=0,
+    )
+    monkeypatch.setattr(macro, "predict_macro_phi_probs", lambda params, x, cfg: jnp.full(x.shape[:-1] + (4,), 0.25))
+    good = cross_game_macro_probe(trajectory)
+    assert good["macro_cross_game_pairs"] == e
+    assert abs(good["macro_cross_game_brier_regression"]) < 1e-8
+    monkeypatch.setattr(
+        macro,
+        "predict_macro_phi_probs",
+        lambda params, x, cfg: jnp.broadcast_to(jnp.array([1.0, 0, 0, 0]), x.shape[:-1] + (4,)),
+    )
+    bad = cross_game_macro_probe(trajectory)
+    assert bad["macro_cross_game_brier_regression"] > 0.5
+
+
+def test_critic_reservoir_is_bounded_repeatable_and_keeps_cache_alignment():
+    from ach.phase1_targets import CRITIC_CACHE_KEYS, CriticReservoir
+
+    a, b = CriticReservoir(7, 32), CriticReservoir(7, 32)
+    for start in range(0, 100, 10):
+        values = np.arange(start, start + 10, dtype=np.float32)[:, None, None]
+        chunk = {k: values for k in CRITIC_CACHE_KEYS}
+        chunk.update(valid_step=np.ones((10, 1), bool), nontrivial=np.ones((10, 1), bool))
+        a.add(chunk, start, 0, 1)
+        b.add(chunk, start, 0, 1)
+    ca, ta, ga = a.sample()
+    cb, tb, gb = b.sample()
+    np.testing.assert_array_equal(ta, tb)
+    assert len(ta) == 7 and len(np.unique(ta)) == 7
+    for k in CRITIC_CACHE_KEYS:
+        np.testing.assert_array_equal(ca[k][:, 0], ta)
+        np.testing.assert_array_equal(ca[k], cb[k])
+    assert np.all(ga == 0)
+
+
+def test_reuse_inputs_does_not_import_old_critics_or_overwrite_new_cache(tmp_path):
+    from ach.run_phase1 import reuse_phase1_input_cache
+
+    old, new = tmp_path / "old" / "phase1_bundle", tmp_path / "new" / "phase1_bundle"
+    old.mkdir(parents=True)
+    new.mkdir(parents=True)
+    for name in (
+        "macro_phi.pkl",
+        "macro_phi_provenance.json",
+        "macro_phi_history.json",
+        "phase1_checkpoint.pkl",
+        "phase1_candidate.pkl",
+        "best_critic.pkl",
+        "ema_params.msgpack",
+        "run_signature.json",
+    ):
+        (old / name).write_bytes(name.encode())
+    (old / "source_inputs").mkdir()
+    (old / "source_inputs" / "manifest.json").write_text("source-metadata")
+    (new / "macro_phi_history.json").write_text("newer-history")
+    reuse_phase1_input_cache(old.parent, new)
+    assert (new / "macro_phi.pkl").read_bytes() == b"macro_phi.pkl"
+    assert (new / "source_inputs" / "manifest.json").read_text() == "source-metadata"
+    assert (new / "macro_phi_history.json").read_text() == "newer-history"
+    assert not (new / "phase1_checkpoint.pkl").exists()
+    assert not (new / "best_critic.pkl").exists()
+    assert not (new / "run_signature.json").exists()
+    with pytest.raises(SystemExit, match="DIFFERENT"):
+        reuse_phase1_input_cache(new, new)
+
+
+def test_old_target_checkpoint_rejected_before_parity_or_training(tmp_path, monkeypatch):
+    import ach.phase1_trainer as trainer
+
+    p0 = Phase0Bundle(config=Phase0Config.tiny(), ema_params={}, gate_passed=True)
+    out = tmp_path / "bundle"
+    out.mkdir()
+    old = pickle.dumps({"format_version": 2, "update": 80})
+    (out / "phase1_checkpoint.pkl").write_bytes(old)
+    monkeypatch.setattr(
+        trainer,
+        "run_phase1_feature_parity_check",
+        lambda **kwargs: pytest.fail("old checkpoint must fail before costly parity"),
+    )
+    with pytest.raises(ValueError, match="previous target protocol"):
+        trainer.train_phase1(p0, [], [], out, Phase1Config.tiny(), resume=True, verbose=False)
+    assert (out / "phase1_checkpoint.pkl").read_bytes() == old
+
+
+def test_terminal_supervision_breaks_teacher_bootstrap_fixed_point():
+    from ach.phase1_trainer import compute_phase1_critic_loss
+
+    cfg = replace(Phase1Config.tiny().warmup, teacher_tenpai_aux_weight=0.0)
+    logits = jnp.zeros((2, 4), jnp.float32)
+
+    def loss(z, target):
+        out = {"teacher_rank_logits": z, "student_rank_logits": z}
+        return compute_phase1_critic_loss(out, target, jnp.zeros((2, 3)), cfg)[0]
+
+    # With no new terminal evidence, a constant Teacher bootstraps itself and
+    # the Student distills that same distribution; rank gradients vanish.
+    soft = jnp.full((2, 4), 0.25)
+    fixed_point_gradient = jax.grad(loss)(logits, soft)
+    np.testing.assert_allclose(fixed_point_gradient, 0, atol=1e-7)
+    terminal = jnp.array([[1.0, 0, 0, 0], [1.0, 0, 0, 0]])
+    supervised_gradient = jax.grad(loss)(logits, terminal)
+    assert float(jnp.linalg.norm(supervised_gradient)) > 0.5

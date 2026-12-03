@@ -58,6 +58,7 @@ class RolloutConfig:
     stagger_envs: bool = False  # Training starts from BC-only states; no rule-based stagger.
     seed: int = 42
     bootstrap_max_steps: int = 512
+    defer_teacher: bool = True  # Batch privileged critic inference outside the environment scan.
 
 
 @dataclass(frozen=True)
@@ -93,13 +94,18 @@ class WarmupTrainConfig:
     grad_clip_norm: float = 0.5
     # Simplex TD(lambda) & Rao-Blackwell blending weights
     lambda_v: float = 0.95
-    alpha_rb_east: float = 0.30
-    alpha_rb_south13: float = 0.15
+    alpha_rb_east: float = 0.0  # v3 uses terminal supervision until independent ablation supports macro shrinkage.
+    alpha_rb_south13: float = 0.0
     alpha_rb_south4: float = 0.0
-    # Phase 1 loss weights: CE(tea, targ) + 0.35*CE(stu, targ) + 0.65*CE(stu, sg(tea))
-    student_target_weight: float = 0.35
-    student_distill_weight: float = 0.65
+    # Complete-game supervision must dominate teacher distillation.
+    student_target_weight: float = 0.75
+    student_distill_weight: float = 0.25
     teacher_tenpai_aux_weight: float = 0.05
+    target_protocol_version: int = 3
+    train_hanchans_per_update: int = 128
+    complete_game_max_steps: int = 6000
+    terminal_target_weight: float = 0.75
+    selection_num_games: int = 256
     # Empty-run GAE probe settings (strictly sparse terminal reward, gamma=1.0)
     gae_gamma: float = 1.0
     gae_lambda: float = 0.96
@@ -148,7 +154,7 @@ class Phase1GateConfig:
     min_student_ce_improvement: float = 0.001
     max_student_ece: float = 0.025
     max_macro_online_residual: float = 0.04
-    max_rb_brier_regression: float = 0.005
+    max_rb_brier_regression: float = 0.005  # Cross-game predictive Brier delta; same-label targets diagnostic only.
     max_student_mean_bias: float = 2.0  # |E[V_pub - actual_return]| on the same decisions, in pt.
     student_cal_slope_range: Tuple[float, float] = (0.85, 1.15)
     max_policy_drift: float = 0.0  # Strictly zero-bit policy drift
@@ -172,6 +178,8 @@ class Phase1Config:
     gate: Phase1GateConfig = field(default_factory=Phase1GateConfig)
 
     def __post_init__(self) -> None:
+        if self.warmup.target_protocol_version != 3:
+            raise ValueError("Phase 1 requires complete-game value target protocol v3")
         if self.rollout.temperature != 1.0 or self.warmup.gae_gamma != 1.0:
             raise ValueError("Phase 1 requires stochastic temperature=1 and sparse-reward gamma=1")
         if not 0.0 <= self.warmup.lambda_v <= 1.0 or not 0.0 <= self.warmup.gae_lambda <= 1.0:
@@ -193,6 +201,9 @@ class Phase1Config:
                 self.warmup.val_rollout_steps,
                 self.warmup.num_minibatches,
                 self.warmup.update_epochs,
+                self.warmup.train_hanchans_per_update,
+                self.warmup.complete_game_max_steps,
+                self.warmup.selection_num_games,
                 self.dup_eval.num_walls,
                 self.dup_eval.max_kyokus_per_wall,
             )
@@ -215,6 +226,8 @@ class Phase1Config:
             raise ValueError("Phase 1 requires score-aware MacroPhi architecture version 3")
         if min(self.macro_phi.epochs, self.macro_phi.min_epochs, self.macro_phi.early_stop_patience) <= 0:
             raise ValueError("MacroPhi epoch budget and patience must be positive")
+        if not 0 <= self.warmup.terminal_target_weight <= 1:
+            raise ValueError("Terminal target weight must be in [0, 1]")
 
     @classmethod
     def tiny(cls) -> "Phase1Config":
@@ -252,6 +265,9 @@ class Phase1Config:
                 val_rollout_steps=16,
                 val_num_games=4,
                 val_max_steps=16,
+                train_hanchans_per_update=4,
+                complete_game_max_steps=4096,
+                selection_num_games=4,
                 validate_every=0,
                 log_every=1,
                 checkpoint_every=1,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -273,21 +274,41 @@ def restore_phase1_from_hf(cfg: Phase1RunConfig, *, force: bool = False) -> bool
         print(f"[hf] {cfg.hf_token_secret} not found; skipping Phase 1 HF restore")
         return False
     try:
-        from huggingface_hub import snapshot_download
+        from huggingface_hub import HfApi, snapshot_download
 
-        cfg.bundle_dir.mkdir(parents=True, exist_ok=True)
-        snapshot_download(
-            repo_id=cfg.hf_repo,
-            repo_type="model",
-            local_dir=str(cfg.bundle_dir),
-            allow_patterns=list(PHASE1_BUNDLE_PATTERNS),
-            token=tok,
-        )
+        # snapshot_download may return an existing local_dir after a 404/offline
+        # failure. Probe the remote revision first, then download into a NEW
+        # directory, so local files cannot masquerade as a successful restore.
+        info = HfApi(token=tok).repo_info(repo_id=cfg.hf_repo, repo_type="model")
+        revision = info.sha
+        if not revision:
+            raise RuntimeError("Remote Phase 1 repository has no resolved commit")
+        cfg.bundle_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".phase1-restore-", dir=cfg.bundle_dir.parent) as temp_dir:
+            stage = Path(temp_dir) / "snapshot"
+            snapshot_download(
+                repo_id=cfg.hf_repo,
+                repo_type="model",
+                revision=revision,
+                local_dir=str(stage),
+                allow_patterns=list(PHASE1_BUNDLE_PATTERNS),
+                token=tok,
+            )
+            files = [
+                p for p in _matching_files(stage, PHASE1_BUNDLE_PATTERNS) if ".cache" not in p.relative_to(stage).parts
+            ]
+            if not files:
+                print(f"[hf] remote Phase 1 repo has no artifacts at {revision}; keeping local state")
+                return False
+            for src in files:
+                dst = cfg.bundle_dir / src.relative_to(stage)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.replace(dst)
         print(f"[hf] restored Phase 1 artifacts from {_repo_url(cfg.hf_repo, 'model')}")
         return True
     except Exception as exc:
         if _is_missing_repo(exc):
-            print(f"[hf] repo {cfg.hf_repo} does not exist yet; starting fresh")
+            print(f"[hf] repo {cfg.hf_repo} not found or inaccessible; keeping local state (first run is allowed)")
         else:
             print(f"[hf] Phase 1 restore skipped ({type(exc).__name__}: {exc})")
         return False

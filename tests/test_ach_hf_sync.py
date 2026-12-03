@@ -339,3 +339,56 @@ def test_split_is_complete_checks_declared_shard_names(tmp_path):
 
     (split / "phase0_shard_00001.npz").unlink()
     assert split_is_complete(split)
+
+
+@pytest.mark.parametrize("scenario", ["missing", "empty_fallback", "partial_failure", "success"])
+def test_phase1_restore_requires_real_remote_artifacts(tmp_path, monkeypatch, capsys, scenario):
+    from types import SimpleNamespace
+
+    import huggingface_hub
+    from huggingface_hub.utils import RepositoryNotFoundError
+
+    import ach.phase1_notebook as phase1
+
+    cfg = phase1.Phase1RunConfig(out_dir=tmp_path / "out", hf_repo="owner/phase1", fail_on_gate=False)
+    cfg.bundle_dir.mkdir(parents=True)
+    local = cfg.bundle_dir / "local.json"
+    local.write_text("keep-local")
+    calls = []
+    monkeypatch.setattr(phase1, "resolve_hf_token", lambda **kwargs: "hf_fake")
+
+    class Api:
+        def __init__(self, **kwargs):
+            pass
+
+        def repo_info(self, **kwargs):
+            calls.append("repo_info")
+            if scenario == "missing":
+                raise RepositoryNotFoundError("404")
+            return SimpleNamespace(sha="resolved-commit")
+
+    def download(**kwargs):
+        calls.append("snapshot")
+        assert kwargs["revision"] == "resolved-commit"
+        stage = Path(kwargs["local_dir"])
+        assert stage != cfg.bundle_dir
+        assert not stage.exists()
+        if scenario in ("success", "partial_failure"):
+            stage.mkdir(parents=True)
+            (stage / "macro_phi.pkl").write_bytes(b"remote-macro")
+        if scenario == "partial_failure":
+            raise OSError("connection dropped")
+        return str(stage)  # Simulate snapshot_download's silent local fallback.
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    restored = phase1.restore_phase1_from_hf(cfg)
+    text = capsys.readouterr().out
+    assert restored == (scenario == "success")
+    assert ("restored Phase 1 artifacts" in text) == (scenario == "success")
+    assert local.read_text() == "keep-local"
+    assert cfg.macro_phi_path.is_file() == (scenario == "success")
+    assert not list(cfg.bundle_dir.parent.glob(".phase1-restore-*"))
+    if scenario == "missing":
+        assert calls == ["repo_info"]
+        assert "not found or inaccessible" in text

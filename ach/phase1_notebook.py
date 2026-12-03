@@ -191,6 +191,78 @@ def phase0_bundle_ready(cfg: Phase1RunConfig) -> bool:
     return all((cfg.phase0_bundle_dir / name).is_file() for name in _PHASE0_REQUIRED_FILES)
 
 
+def check_phase1_rebuild_run(cfg: Phase1RunConfig, *, require_tpu: bool = True) -> Dict[str, Any]:
+    """Check a rebuild destination before restoring inputs or starting training.
+
+    Fresh mode never reads previous Phase 1 artifacts. Resume must be selected
+    explicitly and is still subject to the trainer's exact-protocol checks.
+    This check is read-only: it never creates a remote repo or removes files.
+    """
+    from ach.phase1_config import Phase1Config
+
+    if cfg.reuse_inputs_from is not None:
+        raise ValueError("A Phase 1 rebuild requires reuse_inputs_from=None")
+    if cfg.preset != "default" or not cfg.fail_on_gate or cfg.skip_dup_eval or not cfg.enforce_tpu_speed_gates:
+        raise ValueError("The rebuild notebook requires the production preset and all acceptance gates")
+    protocol = Phase1Config().warmup.target_protocol_version
+    if protocol != 3:
+        raise ValueError("Update the repository: the rebuild notebook requires target protocol v3")
+    output = cfg.out_dir.resolve()
+    for source in (cfg.phase0_bundle_dir, cfg.shard_dir, cfg.raw_data_dir):
+        path = source.resolve()
+        if output.is_relative_to(path) or path.is_relative_to(output):
+            raise ValueError(f"Rebuild output overlaps a source directory: {source}")
+    local = [
+        p
+        for p in _matching_files(cfg.bundle_dir, PHASE1_BUNDLE_PATTERNS)
+        if ".cache" not in p.relative_to(cfg.bundle_dir).parts
+    ]
+    if local and not cfg.resume:
+        raise FileExistsError(
+            f"Fresh rebuild destination already has {len(local)} artifacts: {cfg.bundle_dir}. "
+            "Choose a new RUN_NAME, or set RESUME_THIS_RUN=True to continue this same run."
+        )
+    if require_tpu:
+        import jax
+
+        devices = jax.local_devices()
+        if not devices or any(d.platform != "tpu" for d in devices):
+            raise RuntimeError("Select a Colab TPU runtime before starting the full Phase 1 rebuild")
+    remote_artifacts = 0
+    if cfg.hf_repo:
+        from huggingface_hub import HfApi
+
+        tok = _require_token(None, cfg.hf_token_secret)
+        api = HfApi(token=tok)
+        try:
+            api.repo_info(repo_id=cfg.hf_repo, repo_type="model")
+            names = api.list_repo_files(repo_id=cfg.hf_repo, repo_type="model")
+        except Exception as exc:
+            if not _is_missing_repo(exc):
+                raise
+            names = []
+            print(f"[rebuild] HF repo {cfg.hf_repo} is absent or inaccessible; no remote artifacts restored")
+        # README/.gitattributes alone do not constitute a previous training run.
+        remote_artifacts = sum(
+            Path(name).suffix in {".pkl", ".json", ".npz", ".msgpack", ".safetensors"} for name in names
+        )
+        if remote_artifacts and not cfg.resume:
+            raise FileExistsError(
+                f"HF destination {cfg.hf_repo} already has {remote_artifacts} training artifacts. "
+                "Choose a new HF_OUTPUT_REPO, or set RESUME_THIS_RUN=True for this same run."
+            )
+    result = {
+        "mode": "resume_same_run" if cfg.resume else "fresh_rebuild",
+        "target_protocol": protocol,
+        "out_dir": str(cfg.out_dir),
+        "hf_repo": cfg.hf_repo,
+        "local_artifacts": len(local),
+        "remote_artifacts": remote_artifacts,
+    }
+    print(f"[rebuild] mode={result['mode']} protocol=v{protocol} out_dir={cfg.out_dir} HF={cfg.hf_repo}")
+    return result
+
+
 def restore_phase0_bundle_for_phase1(cfg: Phase1RunConfig, *, force: bool = False) -> Path:
     """Restore frozen Phase 0 EMA weights (`ema_params.msgpack` + `manifest.json`) from HF."""
     if phase0_bundle_ready(cfg) and not force:

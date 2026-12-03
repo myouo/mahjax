@@ -104,6 +104,8 @@ python -m ach.run_phase1 \
 
 Colab Notebook `notebooks/ach_phase1_colab.ipynb` 在当前kernel内运行。输入恢复会按Shard manifest下载原始年度牌谱；缓存MacroPhi不能替代真实Parity所需的Shard与原始日志。旧Phase1实现的缓存、checkpoint需在新输出目录重新开始。
 
+完全不复用旧Phase1产物时，使用独立的 [全新重建Notebook](../notebooks/ach_phase1_rebuild_colab.ipynb)：默认 `RUN_NAME="ach_phase1_rebuild_v3"`、独立HF仓库、`RESUME_THIS_RUN=False`、`reuse_inputs_from=None`。它只恢复Phase0输入，重新生成MacroPhi、开局提取缓存、牌山池及Critic检查点。首次运行检查本地/远端目标已有产物时会停止，不会覆盖；同一次重建断线后显式设 `RESUME_THIS_RUN=True` 才允许恢复。TPU和全部验收门槛保持启用。
+
 ## 8. 2026-12-04 首次在线预热失败的根因记录
 
 一次80更新运行得到Student CE=1.07593、R²=.3784、校准斜率1.012、GAE均值−.00082/std=.2584，冻结漂移0，说明绝对精度合格；但相对Phase0改善约0、95%下界−.0008，不能声称能力增强。宏观混合目标的同标签Brier回退=.0231（原门槛=.005）包含上述评价偏差；不是宏观模型ECE=.0043时就能保证价值目标无偏。逐chunk Teacher自举、每座位λ=.95快速淡化远期真实标签、Student蒸馏占65%、两头总和选模，都可能削弱新监督或掩盖Student退化；固定点最小例子证明这些机制会缺乏新梯度，但没有指定Phase0权重的受控消融，尚不能量化它们各自对此次近零改善的因果贡献。v3以完整半庄监督和Student优先选模替换这些环节；Student改善≥.001及95%下界≥0门槛不降低。

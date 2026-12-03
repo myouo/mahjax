@@ -33,6 +33,7 @@ tests/red_mahjong/test_replay.py
 /logs/
 /data/
 /checkpoints/
+/tmp/
 params
 offline_data
 

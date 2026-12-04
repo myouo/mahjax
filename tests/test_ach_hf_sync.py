@@ -392,3 +392,67 @@ def test_phase1_restore_requires_real_remote_artifacts(tmp_path, monkeypatch, ca
     if scenario == "missing":
         assert calls == ["repo_info"]
         assert "not found or inaccessible" in text
+
+
+def test_phase1_upload_pins_published_files_and_never_scans_live_temporaries(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    import ach.phase1_notebook as phase1
+
+    cfg = phase1.Phase1RunConfig(out_dir=tmp_path / "run", hf_repo="owner/run")
+    bundle = cfg.bundle_dir
+    (bundle / "source_inputs").mkdir(parents=True)
+    (bundle / "source_inputs" / "macro_openings_train.tmp.npz").write_bytes(b"partial")
+    (bundle / "phase1_checkpoint.pkl.tmp").write_bytes(b"partial")
+    (bundle / ".cache").mkdir()
+    (bundle / ".cache" / "metadata.json").write_text("secret-cache")
+    checkpoint = bundle / "phase1_checkpoint.pkl"
+    checkpoint.write_bytes(b"checkpoint-before")
+    (bundle / "source_inputs" / "macro_openings_val.npz").write_bytes(b"published-val")
+    calls = []
+    monkeypatch.setattr(phase1, "_require_token", lambda *args: "hf_fake")
+
+    class Api:
+        def __init__(self, **kwargs):
+            pass
+
+        def create_repo(self, **kwargs):
+            calls.append("create")
+
+        def upload_folder(self, **kwargs):
+            stage = Path(kwargs["folder_path"])
+            assert stage != bundle
+            expected = {"phase1_checkpoint.pkl", "source_inputs/macro_openings_val.npz"}
+            assert set(kwargs["allow_patterns"]) == expected
+            assert {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()} == expected
+            # Publish a new checkpoint AFTER snapshot staging. The immutable
+            # snapshot still contains the previous version throughout upload.
+            temporary = checkpoint.with_suffix(".pkl.tmp")
+            temporary.write_bytes(b"checkpoint-after")
+            temporary.replace(checkpoint)
+            assert (stage / "phase1_checkpoint.pkl").read_bytes() == b"checkpoint-before"
+            assert checkpoint.read_bytes() == b"checkpoint-after"
+            (bundle / "new.tmp.npz").write_bytes(b"incomplete")
+            calls.append("upload")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    summary = phase1.upload_phase1_bundle(cfg)
+    assert summary["num_files"] == 2 and calls == ["create", "upload"]
+    assert not list(bundle.parent.glob(".phase1-upload-*"))
+    uploader = phase1._Phase1HFUploader(cfg)
+    signature = uploader._signature()
+    assert {row[0] for row in signature} == {"phase1_checkpoint.pkl", "source_inputs/macro_openings_val.npz"}
+
+
+def test_phase1_upload_signature_tolerates_publication_during_enumeration(tmp_path, monkeypatch):
+    import ach.phase1_notebook as phase1
+
+    cfg = phase1.Phase1RunConfig(out_dir=tmp_path / "run", hf_repo="owner/run")
+    cfg.bundle_dir.mkdir(parents=True)
+    vanished = cfg.bundle_dir / "vanished.npz"
+    good = cfg.bundle_dir / "macro_phi.pkl"
+    good.write_bytes(b"published")
+    staging = cfg.bundle_dir / "macro.tmp.npz"
+    monkeypatch.setattr(phase1, "_matching_files", lambda *args: [vanished, good, staging])
+    signature = phase1._Phase1HFUploader(cfg)._signature()
+    assert len(signature) == 1 and signature[0][0] == "macro_phi.pkl"

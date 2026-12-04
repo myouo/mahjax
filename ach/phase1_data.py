@@ -359,9 +359,11 @@ def prepare_phase1_source_inputs(
             tmp = dst.with_suffix(".tmp.npz")
             np.savez_compressed(tmp, **arr)
             tmp.replace(dst)
-    meta.write_text(
+    meta_tmp = meta.with_suffix(".json.tmp")
+    meta_tmp.write_text(
         json.dumps(
             {"input_digest": digest, "parity": parity, "cache_hashes": [file_digest(p) for p in paths]}, indent=2
         )
     )
+    meta_tmp.replace(meta)
     return *paths, parity, digest

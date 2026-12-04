@@ -9,6 +9,8 @@ pass-gate rendering, and warmup curve plotting live here so they are unit-testab
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -39,6 +41,24 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CONTENT_ROOT = Path("/content")
 PHASE1_BUNDLE_PATTERNS: tuple[str, ...] = ("*.pkl", "*.json", "*.npz", "*.msgpack", "*.png", "*.md")
 _PHASE0_REQUIRED_FILES: tuple[str, ...] = ("ema_params.msgpack", "manifest.json")
+
+
+def _published_phase1_files(root: Path) -> list[tuple[Path, os.stat_result]]:
+    """Exclude atomic writer staging paths and tolerate concurrent publication.
+
+    A source writer may replace a file between directory enumeration and stat.
+    Files named *.tmp.npz, *.pkl.tmp and hidden HF metadata are never artifacts.
+    """
+    result = []
+    for path in _matching_files(root, PHASE1_BUNDLE_PATTERNS):
+        relative = path.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts) or ".tmp" in path.name:
+            continue
+        try:
+            result.append((path, path.stat()))
+        except FileNotFoundError:
+            continue
+    return result
 
 
 def _runtime_root() -> Path:
@@ -314,7 +334,7 @@ def upload_phase1_bundle(
     if not repo:
         raise ValueError("hf_repo is empty; set Phase1RunConfig.hf_repo")
     bundle = Path(cfg.bundle_dir)
-    files = _matching_files(bundle, PHASE1_BUNDLE_PATTERNS)
+    files = _published_phase1_files(bundle)
     if not files:
         raise FileNotFoundError(f"no Phase 1 artifacts under {bundle}")
 
@@ -326,18 +346,40 @@ def upload_phase1_bundle(
         private=cfg.hf_private if private is None else bool(private),
         exist_ok=True,
     )
-    total_mb = sum(p.stat().st_size for p in files) / (1024**2)
     url = _repo_url(repo, "model")
-    print(f"[hf] uploading {len(files)} Phase 1 files ({total_mb:.1f} MB) -> {url} ...", flush=True)
-    api.upload_folder(
-        folder_path=str(bundle),
-        repo_id=repo,
-        repo_type="model",
-        allow_patterns=list(PHASE1_BUNDLE_PATTERNS),
-        commit_message=commit_message or f"Sync ACH Phase 1 bundle ({total_mb:.1f} MB)",
-    )
+    # Pin the immutable inode published by atomic rename. upload_folder must not
+    # rescan the LIVE directory (which may acquire new temporary files), or read
+    # a newer checkpoint halfway through an upload. Staging is on the same
+    # filesystem; hardlinks avoid copying each 100MB checkpoint every 300s.
+    with tempfile.TemporaryDirectory(prefix=".phase1-upload-", dir=bundle.parent) as temp_dir:
+        stage = Path(temp_dir)
+        published = []
+        for src, _ in files:
+            dst = stage / src.relative_to(bundle)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                try:
+                    os.link(src, dst)
+                except OSError as exc:
+                    if isinstance(exc, FileNotFoundError):
+                        continue
+                    shutil.copy2(src, dst)
+                published.append(dst)
+            except FileNotFoundError:
+                continue
+        if not published:
+            raise FileNotFoundError(f"no published Phase 1 artifacts under {bundle}")
+        total_mb = sum(p.stat().st_size for p in published) / (1024**2)
+        print(f"[hf] uploading {len(published)} published Phase 1 files ({total_mb:.1f} MB) -> {url} ...", flush=True)
+        api.upload_folder(
+            folder_path=str(stage),
+            repo_id=repo,
+            repo_type="model",
+            allow_patterns=[p.relative_to(stage).as_posix() for p in published],
+            commit_message=commit_message or f"Sync ACH Phase 1 bundle ({total_mb:.1f} MB)",
+        )
     print(f"[hf] upload complete: {url}", flush=True)
-    return {"repo_id": repo, "url": url, "num_files": len(files), "total_mb": round(total_mb, 2)}
+    return {"repo_id": repo, "url": url, "num_files": len(published), "total_mb": round(total_mb, 2)}
 
 
 def restore_phase1_from_hf(cfg: Phase1RunConfig, *, force: bool = False) -> bool:
@@ -372,9 +414,7 @@ def restore_phase1_from_hf(cfg: Phase1RunConfig, *, force: bool = False) -> bool
                 allow_patterns=list(PHASE1_BUNDLE_PATTERNS),
                 token=tok,
             )
-            files = [
-                p for p in _matching_files(stage, PHASE1_BUNDLE_PATTERNS) if ".cache" not in p.relative_to(stage).parts
-            ]
+            files = [p for p, _ in _published_phase1_files(stage)]
             if not files:
                 print(f"[hf] remote Phase 1 repo has no artifacts at {revision}; keeping local state")
                 return False
@@ -454,8 +494,10 @@ class _Phase1HFUploader:
         self._last_sig: Optional[tuple] = None
 
     def _signature(self) -> tuple:
-        files = _matching_files(self.cfg.bundle_dir, PHASE1_BUNDLE_PATTERNS)
-        return tuple((p.name, p.stat().st_size, int(p.stat().st_mtime)) for p in files)
+        return tuple(
+            (p.relative_to(self.cfg.bundle_dir).as_posix(), st.st_size, st.st_mtime_ns)
+            for p, st in _published_phase1_files(self.cfg.bundle_dir)
+        )
 
     def sync_now(self, *, commit_message: Optional[str] = None) -> None:
         sig = self._signature()

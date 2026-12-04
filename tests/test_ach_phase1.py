@@ -659,9 +659,7 @@ def test_rollout_bootstraps_all_seats_without_macro_tail():
     rollout = build_phase1_selfplay_rollout_fn(model_cfg, cfg.rollout, cfg.macro_phi)
     _, _, a = rollout(states, jax.random.PRNGKey(9), params, macro_a)
     _, _, b = rollout(states, jax.random.PRNGKey(9), params, macro_b)
-    direct = build_phase1_selfplay_rollout_fn(
-        model_cfg, replace(cfg.rollout, defer_teacher=False), cfg.macro_phi
-    )
+    direct = build_phase1_selfplay_rollout_fn(model_cfg, replace(cfg.rollout, defer_teacher=False), cfg.macro_phi)
     _, _, original = direct(states, jax.random.PRNGKey(9), params, macro_a)
     np.testing.assert_array_equal(a["action"], original["action"])
     np.testing.assert_array_equal(a["opp_tenpai"], original["opp_tenpai"])
@@ -804,7 +802,7 @@ def test_macro_cache_upgrade_only_before_critic_updates(tmp_path, monkeypatch):
         raise RuntimeError("reached rollout")
 
     monkeypatch.setattr(trainer, "train_macro_phi_from_shards", rebuild)
-    monkeypatch.setattr(trainer, "run_rollout_with_oom_fallback", end_after_macro)
+    monkeypatch.setattr(trainer, "tune_phase1_rollout", end_after_macro)
     with pytest.raises(RuntimeError, match="reached rollout"):
         trainer.train_phase1(p0, [], [], out, cfg, run_dup_eval=False, verbose=False)
     assert calls == ["rebuild"]
@@ -829,6 +827,15 @@ def test_cached_critics_match_full_forward_and_gradients(dtype):
         priv_live_wall=jnp.ones((2, 34, 4)),
     )
     out = model.apply(params, **inputs, return_critic_cache=True, freeze_backbone=True)
+    policy = model.apply(
+        params, **{k: inputs[k] for k in ("spatial_obs", "event_tokens", "event_mask")}, policy_and_backbone_only=True
+    )
+    np.testing.assert_array_equal(policy["policy_logits"], out["policy_logits"])
+    public = model.apply(
+        params, h_pub=policy["h_pub"], h_spatial=policy["critic_h_spatial"], method=model.public_critic_from_backbone
+    )
+    for key in ("belief_logits", "tenpai_logits", "student_rank_logits", "critic_student_input"):
+        np.testing.assert_allclose(public[key], out[key], atol=2e-6, rtol=1e-6)
     cache = dict(
         student_input=out["critic_student_input"],
         h_pub=out["h_pub"],
@@ -1030,3 +1037,52 @@ def test_terminal_supervision_breaks_teacher_bootstrap_fixed_point():
     terminal = jnp.array([[1.0, 0, 0, 0], [1.0, 0, 0, 0]])
     supervised_gradient = jax.grad(loss)(logits, terminal)
     assert float(jnp.linalg.norm(supervised_gradient)) > 0.5
+
+
+def test_rollout_tuning_measures_skip_and_width_without_relaxing_gate(monkeypatch):
+    import ach.phase1_rollout as rollout
+
+    measured = []
+    root = Phase1Config().rollout
+    speeds = {(64, True): 2592.0, (64, False): 3200.0, (128, False): 4100.0, (128, True): 3300.0}
+
+    def compile_mode(*args, **kwargs):
+        cfg = args[1]
+        return cfg.num_envs, "state", "rng", (cfg.num_envs, cfg.auto_skip_forced)
+
+    def benchmark(*args, **kwargs):
+        mode = kwargs["selfplay_rollout_fn"]
+        measured.append(mode)
+        sps = speeds[mode]
+        return {
+            "rollout_sps": sps,
+            "swap_recompiles": 0,
+            "swap_overhead_frac": 0.01,
+            "rollout_engine_sps": sps * 1.1,
+            "rollout_nontrivial_sps": sps * 0.9,
+        }
+
+    monkeypatch.setattr(rollout, "run_rollout_with_oom_fallback", compile_mode)
+    monkeypatch.setattr(rollout, "benchmark_rollout_and_opponent_swap", benchmark)
+    selected, state, rng, fn, metrics, reports = rollout.tune_phase1_rollout(
+        Phase0Config.tiny().model, root, MacroPhiConfig(), {}, {}, min_sps=3500, enable_tuning=True
+    )
+    assert measured == [(64, True), (64, False), (128, False)]
+    assert selected.num_envs == 128 and selected.auto_skip_forced is False
+    assert metrics["rollout_sps"] == 4100 and len(reports) == 3
+    assert selected.temperature == 1.0
+    # If every physical mode is slow, return honest measurements; the trainer
+    # remains responsible for rejecting the unchanged production threshold.
+    measured.clear()
+    speeds.update({k: 2500 for k in speeds})
+    *_, metrics, reports = rollout.tune_phase1_rollout(
+        Phase0Config.tiny().model, root, MacroPhiConfig(), {}, {}, min_sps=3500, enable_tuning=True
+    )
+    assert len(measured) == 4 and metrics["rollout_sps"] == 2500
+
+
+def test_training_decision_capacity_independent_of_tuned_rollout_width():
+    cfg = Phase1Config()
+    wide = replace(cfg, rollout=replace(cfg.rollout, num_envs=128, auto_skip_forced=False))
+    assert wide.warmup.train_decisions_per_update == cfg.warmup.train_decisions_per_update == 65536
+    assert wide.warmup.target_protocol_version == cfg.warmup.target_protocol_version == 3

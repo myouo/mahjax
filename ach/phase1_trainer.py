@@ -51,12 +51,11 @@ from ach.phase1_macro_phi import (
     train_macro_phi_from_shards,
 )
 from ach.phase1_rollout import (
-    benchmark_rollout_and_opponent_swap,
     build_phase1_selfplay_rollout_fn,
     compute_alpha_rb,
     compute_simplex_td_lambda_targets_4seat,
     evaluate_sparse_gae_probe,
-    run_rollout_with_oom_fallback,
+    tune_phase1_rollout,
 )
 from ach.phase1_targets import (
     CRITIC_CACHE_KEYS,
@@ -607,6 +606,13 @@ def _save_json_atomic(path: Path, payload: Any) -> Path:
     return path
 
 
+def _save_phase1_params_atomic(params: Any, path: Path) -> None:
+    """Publish msgpack only once complete, so HF snapshots never pin partial bytes."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    save_params(params, tmp)
+    os.replace(tmp, path)
+
+
 def load_phase1_ready_bundle(path: Path | str) -> Dict[str, Any]:
     """Load `phase1_ready.pkl` for Phase 2 RL handoff or inspection."""
     with open(path, "rb") as f:
@@ -665,7 +671,7 @@ def collect_complete_validation(
     root = jax.random.PRNGKey(cfg.warmup.val_seed if seed is None else seed)
     reservoir = (
         CriticReservoir(
-            cfg.rollout.num_envs * cfg.rollout.rollout_steps * cfg.rollout.chunks_per_update,
+            cfg.warmup.train_decisions_per_update,
             cfg.warmup.val_seed if seed is None else seed,
         )
         if retain_training_cache
@@ -953,6 +959,43 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             )
             raise ValueError("MacroPhi is not qualified for value targets: " + ", ".join(failed))
 
+    # Record the effective hardware mode BEFORE creating the resume signature.
+    # Input-cache provenance does not depend on environment batching.
+    hardware_path = bundle_dir / "rollout_hardware.json"
+    rollout_cfg = cfg.rollout
+    checkpoint_exists = resume and ckpt_path.is_file()
+    if checkpoint_exists:
+        if hardware_path.is_file():
+            saved_hardware = json.loads(hardware_path.read_text())
+            rollout_cfg = replace(
+                rollout_cfg,
+                num_envs=int(saved_hardware["num_envs"]),
+                auto_skip_forced=bool(saved_hardware["auto_skip_forced"]),
+            )
+        else:
+            rollout_cfg = replace(rollout_cfg, num_envs=int(resume_header["num_envs"]))
+    selected_rollout, env_state, rollout_rng, rollout_fn, bench_metrics, tuning_report = tune_phase1_rollout(
+        model_cfg=model_cfg,
+        rollout_cfg=rollout_cfg,
+        macro_phi_cfg=loaded_mp_cfg,
+        model_params=ref_params,
+        macro_phi_params=macro_phi_params,
+        min_sps=cfg.gate.min_rollout_sps,
+        enable_tuning=(cfg.gate.enforce_tpu_speed_gates and cfg.rollout.tune_throughput and not checkpoint_exists),
+        verbose=verbose,
+    )
+    if checkpoint_exists and selected_rollout != rollout_cfg:
+        raise ValueError("Checkpoint hardware mode cannot change during exact resume")
+    cfg = replace(cfg, rollout=selected_rollout)
+    actual_num_envs = selected_rollout.num_envs
+    _save_json_atomic(
+        hardware_path,
+        {
+            "num_envs": actual_num_envs,
+            "auto_skip_forced": selected_rollout.auto_skip_forced,
+            "benchmarks": tuning_report,
+        },
+    )
     signature = hashlib.sha256(
         json.dumps(
             {
@@ -967,36 +1010,13 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
         ).encode()
     ).hexdigest()
     signature_path = bundle_dir / "run_signature.json"
-    if resume and signature_path.is_file() and json.loads(signature_path.read_text())["signature"] != signature:
+    if (
+        checkpoint_exists
+        and signature_path.is_file()
+        and json.loads(signature_path.read_text())["signature"] != signature
+    ):
         raise ValueError("Resume source/config/Phase 0/MacroPhi mismatch; choose a new output directory")
     _save_json_atomic(signature_path, {"signature": signature, "source_digest": source_digest})
-
-    # ------------------------------------------------------------------
-    # Stage 3: Gate 1B — benchmark the SAME complete-game kernel used in training.
-    # ------------------------------------------------------------------
-    actual_num_envs, env_state, rollout_rng, rollout_fn = run_rollout_with_oom_fallback(
-        model_cfg=model_cfg,
-        rollout_cfg=cfg.rollout,
-        macro_phi_cfg=loaded_mp_cfg,
-        model_params=ref_params,
-        macro_phi_params=macro_phi_params,
-        seed=cfg.rollout.seed,
-        verbose=verbose,
-        complete_games=True,
-    )
-    bench_metrics = benchmark_rollout_and_opponent_swap(
-        model_cfg=model_cfg,
-        rollout_cfg=cfg.rollout,
-        macro_phi_cfg=loaded_mp_cfg,
-        model_params=ref_params,
-        macro_phi_params=macro_phi_params,
-        num_envs=actual_num_envs,
-        env_state=env_state,
-        rng_key=rollout_rng,
-        selfplay_rollout_fn=rollout_fn,
-        n_timed_iters=3 if cfg.gate.enforce_tpu_speed_gates else 1,
-        verbose=verbose,
-    )
     all_metrics.update(bench_metrics)
     if (
         cfg.gate.production
@@ -1010,9 +1030,13 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
                 "stage": "rollout_benchmark",
                 "failed_checks": ["rollout_sps"],
                 "metrics": all_metrics,
+                "benchmarks": tuning_report,
             },
         )
-        raise ValueError("Rollout throughput is below the production gate; no expensive warmup was started")
+        raise ValueError(
+            "All measured rollout modes are below the production SPS gate; inspect rollout_hardware.json. "
+            "No critic update was applied; input caches can be reused on retry."
+        )
 
     # ------------------------------------------------------------------
     # Stage 4: Gate 2 — Persisted Wall Pool & 128 x 4 Duplicate Self-Check
@@ -1143,7 +1167,7 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             raise ValueError("No genuine decisions in complete-game training batch")
         # Keep the update signature constant even when shorter complete games
         # provide fewer decisions. Otherwise every update can recompile on TPU.
-        capacity = actual_num_envs * t_steps * cfg.rollout.chunks_per_update
+        capacity = w_cfg.train_decisions_per_update
         padded = ((capacity + num_mb - 1) // num_mb) * num_mb
         if n > padded:
             raise ValueError("Training reservoir exceeds the configured static capacity")
@@ -1344,7 +1368,7 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
     macro_phi_host = jax.device_get(macro_phi_params)
 
     # Also write msgpack compatible with Phase 0 / Phase 2 loaders
-    save_params(params_host, bundle_dir / "candidate_params.msgpack")
+    _save_phase1_params_atomic(params_host, bundle_dir / "candidate_params.msgpack")
 
     ready_payload = {
         "format_version": PHASE1_BUNDLE_FORMAT_VERSION,
@@ -1367,7 +1391,7 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
     _save_pickle_atomic(candidate_path, ready_payload)
     if gate_report["gate_passed"]:
         _save_pickle_atomic(ready_path, ready_payload)
-        save_params(params_host, bundle_dir / "ema_params.msgpack")
+        _save_phase1_params_atomic(params_host, bundle_dir / "ema_params.msgpack")
     else:
         # A failed rerun must not leave an older file named ready in this run.
         ready_path.unlink(missing_ok=True)

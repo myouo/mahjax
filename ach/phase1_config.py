@@ -59,6 +59,8 @@ class RolloutConfig:
     seed: int = 42
     bootstrap_max_steps: int = 512
     defer_teacher: bool = True  # Batch privileged critic inference outside the environment scan.
+    tune_throughput: bool = True
+    max_tuned_envs: int = 128  # Benchmark MXU-friendly widths; never scale training-buffer capacity with this.
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,7 @@ class WarmupTrainConfig:
     teacher_tenpai_aux_weight: float = 0.05
     target_protocol_version: int = 3
     train_hanchans_per_update: int = 128
+    train_decisions_per_update: int = 65_536
     complete_game_max_steps: int = 6000
     terminal_target_weight: float = 0.75
     selection_num_games: int = 256
@@ -195,6 +198,7 @@ class Phase1Config:
                 self.rollout.rollout_steps,
                 self.rollout.chunks_per_update,
                 self.rollout.bootstrap_max_steps,
+                self.rollout.max_tuned_envs,
                 self.warmup.num_updates,
                 self.warmup.val_num_games,
                 self.warmup.val_max_steps,
@@ -202,6 +206,7 @@ class Phase1Config:
                 self.warmup.num_minibatches,
                 self.warmup.update_epochs,
                 self.warmup.train_hanchans_per_update,
+                self.warmup.train_decisions_per_update,
                 self.warmup.complete_game_max_steps,
                 self.warmup.selection_num_games,
                 self.dup_eval.num_walls,
@@ -249,6 +254,7 @@ class Phase1Config:
                 rollout_steps=16,
                 chunks_per_update=1,
                 stagger_envs=False,
+                tune_throughput=False,
             ),
             dup_eval=DuplicateEvalConfig(
                 num_walls=2,
@@ -266,6 +272,7 @@ class Phase1Config:
                 val_num_games=4,
                 val_max_steps=16,
                 train_hanchans_per_update=4,
+                train_decisions_per_update=64,
                 complete_game_max_steps=4096,
                 selection_num_games=4,
                 validate_every=0,

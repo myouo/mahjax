@@ -363,6 +363,7 @@ class SovereignNextNet(nn.Module):
         priv_live_wall: Optional[jnp.ndarray] = None,
         freeze_backbone: bool = False,
         return_critic_cache: bool = False,
+        policy_and_backbone_only: bool = False,
     ) -> Dict[str, jnp.ndarray]:
         cfg = self.cfg
         kw = compute_layer_kwargs(cfg.compute_dtype)
@@ -448,6 +449,16 @@ class SovereignNextNet(nn.Module):
             ],
             axis=-1,
         )
+
+        if policy_and_backbone_only:
+            if priv_opp_hands is not None or priv_opp_red is not None or priv_live_wall is not None:
+                raise ValueError("Policy-only collection cannot accept privileged inputs")
+            return {
+                "policy_logits": policy_logits,
+                "h_pub": h_pub,
+                "critic_h_spatial": jax.lax.stop_gradient(h_spatial),
+                "critic_public_spatial": jax.lax.stop_gradient(sp_in_f32),
+            }
 
         # 4B. Belief Head: Per-Tile Ownership [B, 34, 4] + Tenpai [B, 3] (fp32)
         belief_in = jnp.concatenate([h_spatial, h_pub_tiled], axis=-1)
@@ -535,6 +546,53 @@ class SovereignNextNet(nn.Module):
             out["teacher_tenpai_logits"] = teacher_tenpai_logits
 
         return out
+
+    @nn.compact
+    def public_critic_from_backbone(self, h_pub, h_spatial) -> Dict[str, jnp.ndarray]:
+        """Exact frozen Belief and Student computations, batchable after sampling.
+
+        Preserve compact __call__'s parameter names and input precision. Moving
+        these policy-independent heads outside scan changes no sampled policy.
+        """
+        cfg = self.cfg
+        kw = compute_layer_kwargs(cfg.compute_dtype)
+        h_pub, h_spatial = jax.tree_util.tree_map(jax.lax.stop_gradient, (h_pub, h_spatial))
+        pub_tiled = jnp.broadcast_to(h_pub[:, None], (h_pub.shape[0], NUM_TILES, cfg.pub_dim))
+        b = nn.gelu(
+            nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_3")(
+                nn.Dense(cfg.belief_hidden_dim, name="belief_tile_fc1", **kw)(
+                    jnp.concatenate([h_spatial, pub_tiled], -1)
+                )
+            )
+        )
+        belief_logits = nn.Dense(4, name="belief_tile_out", dtype=jnp.float32, param_dtype=jnp.float32)(b)
+        t = nn.gelu(
+            nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_4")(
+                nn.Dense(cfg.belief_hidden_dim, name="belief_tenpai_fc1", **kw)(h_pub)
+            )
+        )
+        tenpai_logits = nn.Dense(3, name="belief_tenpai_out", dtype=jnp.float32, param_dtype=jnp.float32)(t)
+        belief_probs = jax.nn.softmax(belief_logits, axis=-1)
+        sym = jnp.mean(jnp.take(belief_probs, INV_PERM_TABLE_6, axis=1), axis=1)
+        student_input = jnp.concatenate(
+            [h_pub, sym.reshape((h_pub.shape[0], NUM_TILES * 4)), jax.nn.sigmoid(tenpai_logits)], -1
+        )
+        stu = nn.gelu(
+            nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_5")(
+                nn.Dense(cfg.value_hidden_dim, name="student_val_fc1", **kw)(student_input)
+            )
+        )
+        stu = nn.gelu(
+            nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_6")(
+                nn.Dense(cfg.value_hidden_dim // 2, name="student_val_fc2", **kw)(stu)
+            )
+        )
+        return {
+            "critic_student_input": jax.lax.stop_gradient(student_input),
+            "student_rank_logits": nn.Dense(4, name="student_val_out", dtype=jnp.float32, param_dtype=jnp.float32)(stu),
+            "belief_logits": belief_logits,
+            "tenpai_logits": tenpai_logits,
+        }
 
     @nn.compact
     def critic_from_cache(

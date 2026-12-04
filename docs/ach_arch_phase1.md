@@ -16,9 +16,11 @@ Shard 的空间特征是 fp16。严格比较 `online.astype(stored.dtype)` 与�
 
 ## 2. JAX Rollout 与四座位时序
 
-默认 `E=64, T=256, chunks=4`，训练缓存容量 `E*T*chunks=65,536` 条有效决策；128 环境对应 131,072 条。每次更新从东1运行128个完整半庄，结束lane保持终态，不把256步chunk当作价值截断。随机优先级reservoir在全部有效决策中等概率保留最多65,536条缓存，长局仍必须完成并提供真实终局标签。MahJax 每步只有一位行动玩家，已经采集四家轮流发生的决策，**不得再乘四**。强制动作不计为有效训练决策并带有损失掩码。日志分别报告转移数与有效决策数。
+默认 `E=64, T=256` 起测，独立配置 `train_decisions_per_update=65,536` 为训练缓存容量。调整到128环境不会将训练缓存、minibatch或有效样本预算翻倍。每次更新从东1运行128个完整半庄，结束lane保持终态，不把256步chunk当作价值截断。随机优先级reservoir在全部有效决策中等概率保留最多65,536条缓存，长局仍必须完成并提供真实终局标签。MahJax 每步只有一位行动玩家，已经采集四家轮流发生的决策，**不得再乘四**。强制动作不计为有效训练决策并带有损失掩码。日志分别报告转移数与有效决策数。
 
-外层 `jit(lax.scan)`、内部批量推理及 `vmap(env.step)`。v3在时间scan中只做公共网络推理，Teacher与对手听牌真值在scan后按512条批处理。冻结的h_pub、h_spatial、Student输入与公开牌面缓存保留fp32位模式；训练epoch仅运行私有编码器和价值头，避免重复计算主干。缓存/原网络的logits与梯度均需逐项对照。参数作为 PyTree 实参；训练轨迹接口支持 `opp_params`、`learner_seats`，为 Phase 2 保留同一轨迹采集协议。Phase 1 使用同一冻结策略为四家随机采样，Temperature 严格为 1。禁用 argmax 和几何折扣；不得在训练开始前用规则策略推进产生分布不同的起始状态。
+外层 `jit(lax.scan)`、内部批量推理及 `vmap(env.step)`。时间scan只计算公共主干和Policy；不影响动作的Belief、Student、Teacher及对手听牌真值均在scan后按512条批处理。冻结的h_pub、h_spatial、Student输入与公开牌面缓存保留fp32位模式；训练epoch仅运行私有编码器和价值头，避免重复计算主干。缓存/原网络的logits与梯度均需逐项对照。参数作为 PyTree 实参；训练轨迹接口支持 `opp_params`、`learner_seats`，为 Phase 2 保留同一轨迹采集协议。Phase 1 使用同一冻结策略为四家随机采样，Temperature 严格为 1。禁用 argmax 和几何折扣；不得在训练开始前用规则策略推进产生分布不同的起始状态。
+
+首个指定硬件模式未达标时，实测 `(64或用户指定宽度, auto_skip=True/False)`、`(128, auto_skip=False/True)`，选择实际达标模式；编译OOM允许按既有规则降宽，但低于64环境不能通过TPU门控。强制跳步在vmap下会对整批运行附加env.step，并非天然提速（见performance.md已有对照）。每种模式以同一初始状态/随机流重复计时，同步全部输出，分别报告 sampled/engine/nontrivial SPS；**3500门控使用 sampled SPS，不拿内部跳过步或已结束lane充数**。结果保存 `rollout_hardware.json`；成功开始更新后，该模式进入运行指纹且精确续训不再自动切换。所有模式都失败仍停止，不降低门槛。本机CPU不能保证最终TPU模式过线。
 
 四座位分别维护反向目标与 GAE carry，不跨座位读取价值。Simplex TD(λ) 保留供截断轨迹接口和诊断使用；正式v3 Critic训练以完整半庄真实顺位One-Hot监督，避免Teacher自举形成缺乏新信号的固定点。可选宏观混合只在非终局小局边界以凸组合替代少量标签，当前默认α=0；原因及证据见下节。
 
@@ -74,6 +76,8 @@ v3模型独立验证结果为整体CE **1.11491**、严格 `round==7` 南4CE **.
 用同一策略和随机流在相同完整半庄上比较预热模型与原 Phase 0，要求轨迹一致、Student CE 改善，按半庄 bootstrap 的95%改善区间下界≥0，Teacher 不退化。这样验证能力提升，而非只验证训练损失变小。决策加权的均分校准使用同一批决策真实回报的经验均值，不能误用四家等权终局的 C/4。
 
 训练协议v3的checkpoint与旧v2互不兼容：不得把已完成80次旧目标更新当成新目标精确续训。保留旧run，使用新输出目录和独立HF仓库，可用`--reuse-inputs-from`复制并重验MacroPhi及源数据缓存，绝不复制旧Critic/优化器。checkpoint 保存 params、optimizer、env_state、rollout_rng、train_rng、update、history、best_score、环境数和运行指纹。输入 Shard/原牌谱内容、Phase 0 参数、MacroPhi、配置不匹配则拒绝续训；恢复后训练轨迹和打乱顺序应与未中断运行一致。
+
+HF上传只扫描已发布的最终文件，排除任意 `.tmp` 与隐藏缓存。目录扫描后stat遇到已被重命名的路径可跳过；上传前在同文件系统建立不可变硬链接快照（不支持硬链接时复制），仅把快照的精确相对路径传给Hub，禁止Hub二次扫描正在训练的活目录。writer采用原子rename（包含source_manifest），防止快照上传中途变为另一个checkpoint。
 
 ## 6. 正式放行门控
 

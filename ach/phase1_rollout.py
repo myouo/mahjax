@@ -17,6 +17,7 @@ TPU v5e-1 (15.75 GB HBM, bf16 MXU) engineering principles:
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
@@ -512,7 +513,8 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 spatial_obs=enc["spatial_obs"],
                 event_tokens=enc["event_tokens"],
                 event_mask=enc["event_mask"],
-                return_critic_cache=rollout_cfg.defer_teacher or retain_critic_cache,
+                return_critic_cache=retain_critic_cache and not rollout_cfg.defer_teacher,
+                policy_and_backbone_only=rollout_cfg.defer_teacher,
                 **private_inputs,
             )
             pol_logits = out["policy_logits"].astype(jnp.float32)
@@ -538,7 +540,11 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 if rollout_cfg.defer_teacher
                 else jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
             )
-            stu_prob = jax.nn.softmax(out["student_rank_logits"].astype(jnp.float32), axis=-1)
+            stu_prob = (
+                jnp.full((e_size, 4), 0.25, jnp.float32)
+                if rollout_cfg.defer_teacher
+                else jax.nn.softmax(out["student_rank_logits"].astype(jnp.float32), axis=-1)
+            )
 
             step_keys = jax.random.split(k_step, e_size)
             raw_next = jax.vmap(env.step)(st, acts, step_keys)
@@ -557,6 +563,9 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 | (raw_next.round_state.round_step < st.round_state.round_step)
                 | done_han
             ).astype(jnp.bool_)
+            # Engine steps include deterministic actions internally skipped by
+            # env.step; keep separate from sampled decisions for honest timing.
+            engine_steps = jnp.where(valid_step, raw_next.step_count - st.step_count, 0)
 
             # Final ranks for ALL 4 seats from pre-reset `raw_next` (valid at `done_han`).
             ranks_all = compute_all_seat_ranks(raw_next.round_state.score, raw_next.round_state.init_wind)  # (E, 4)
@@ -592,6 +601,7 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
 
             item: Dict[str, jnp.ndarray] = {
                 "valid_step": valid_step,
+                "engine_steps": engine_steps.astype(jnp.int32),
                 "truncated": truncated,
                 "nontrivial": jnp.sum(legal, axis=-1) > 1,
                 "current_player": cp.astype(jnp.int8),
@@ -613,7 +623,8 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 "opp_meld_counts": enc["opp_meld_counts"],
             }
             if rollout_cfg.defer_teacher or retain_critic_cache:
-                item["critic_student_input"] = out["critic_student_input"]
+                if not rollout_cfg.defer_teacher:
+                    item["critic_student_input"] = out["critic_student_input"]
                 item["critic_h_pub"] = out["h_pub"]
                 item["critic_h_spatial"] = out["critic_h_spatial"]
                 item["critic_public_spatial"] = out["critic_public_spatial"]
@@ -638,7 +649,6 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
             n = t_steps * e_size
             padded = ((n + batch - 1) // batch) * batch
             cache_keys = (
-                "critic_student_input",
                 "critic_h_pub",
                 "critic_h_spatial",
                 "critic_public_spatial",
@@ -655,9 +665,15 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 )
 
             def _critic_batch(_, x):
+                public = model.apply(
+                    model_params,
+                    h_pub=x["critic_h_pub"],
+                    h_spatial=x["critic_h_spatial"],
+                    method=model.public_critic_from_backbone,
+                )
                 out = model.apply(
                     model_params,
-                    student_input=x["critic_student_input"],
+                    student_input=public["critic_student_input"],
                     h_pub=x["critic_h_pub"],
                     h_spatial=x["critic_h_spatial"],
                     public_spatial=x["critic_public_spatial"],
@@ -671,11 +687,22 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 normal = jax.vmap(lambda h: Shanten.normal(h) - 1)(flattened).reshape(-1, 3)
                 closed = jax.vmap(Shanten.number)(flattened).reshape(-1, 3)
                 tp = (jnp.where(x["opp_meld_counts"] > 0, normal, closed) == 0).astype(jnp.uint8)
-                return None, (jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1), tp)
+                return None, (
+                    jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1),
+                    tp,
+                    public["critic_student_input"],
+                    jax.nn.softmax(public["student_rank_logits"].astype(jnp.float32), axis=-1),
+                )
 
-            _, (teacher_batches, tenpai_batches) = jax.lax.scan(_critic_batch, None, flat)
+            _, (teacher_batches, tenpai_batches, student_inputs, student_batches) = jax.lax.scan(
+                _critic_batch, None, flat
+            )
             traj["teacher_prob"] = teacher_batches.reshape(-1, 4)[:n].reshape(t_steps, e_size, 4)
             traj["opp_tenpai"] = tenpai_batches.reshape(-1, 3)[:n].reshape(t_steps, e_size, 3)
+            traj["student_prob"] = student_batches.reshape(-1, 4)[:n].reshape(t_steps, e_size, 4)
+            traj["critic_student_input"] = student_inputs.reshape((padded,) + student_inputs.shape[2:])[:n].reshape(
+                (t_steps, e_size) + student_inputs.shape[2:]
+            )
         if not retain_critic_cache:
             for key in list(traj):
                 if key.startswith("critic_"):
@@ -904,16 +931,23 @@ def benchmark_rollout_and_opponent_swap(
     # When the kernel holds completed lanes, count only the decisions that were
     # actually advanced. A terminal padded lane cannot inflate throughput.
     st, k = env_state, rng_key
-    elapsed_sp, total_env_steps = 0.0, 0
+    elapsed_sp, total_env_steps, total_engine_steps, total_decisions = 0.0, 0, 0, 0
     for _ in range(max(1, int(n_timed_iters))):
         start = time.perf_counter()
-        st, k, traj = selfplay_rollout_fn(st, k, model_params, macro_phi_params)
-        jax.block_until_ready((st, k, traj))
+        # Same populated start state and random stream for each repetition;
+        # held terminal lanes cannot progressively lower the measured workload.
+        end_st, end_k, traj = selfplay_rollout_fn(st, k, model_params, macro_phi_params)
+        jax.block_until_ready((end_st, end_k, traj))
         duration = time.perf_counter() - start
         steps = int(jax.device_get(jnp.sum(traj["valid_step"])))
         elapsed_sp += duration
         total_env_steps += steps
+        total_engine_steps += int(jax.device_get(jnp.sum(traj.get("engine_steps", traj["valid_step"]))))
+        total_decisions += int(jax.device_get(jnp.sum(traj["valid_step"] & traj["nontrivial"])))
     rollout_sps = float(total_env_steps / elapsed_sp)
+    # The cached trajectory can exceed 1 GB at production width. Release it
+    # before compiling/timing the independent opponent-switch kernel.
+    del traj, end_st, end_k
 
     # 2. Zero-recompile PyTree opponent-swap check (short T for fast overhead check)
     swap_t = min(64, t_steps)
@@ -930,7 +964,7 @@ def benchmark_rollout_and_opponent_swap(
     steady_times = []
     for _ in range(3):
         ts = time.perf_counter()
-        st, k, done_a = swap_fn(st, k, model_params, opp_a, learner_seats)
+        _, _, done_a = swap_fn(st, k, model_params, opp_a, learner_seats)
         jax.block_until_ready(done_a)
         steady_times.append(time.perf_counter() - ts)
     t_steady = float(np.median(steady_times))
@@ -939,7 +973,7 @@ def benchmark_rollout_and_opponent_swap(
     swapped_times = []
     for _ in range(3):
         ts = time.perf_counter()
-        st, k, done_b = swap_fn(st, k, model_params, opp_b, learner_seats)
+        _, _, done_b = swap_fn(st, k, model_params, opp_b, learner_seats)
         jax.block_until_ready(done_b)
         swapped_times.append(time.perf_counter() - ts)
     t_swap = float(np.median(swapped_times))
@@ -956,8 +990,97 @@ def benchmark_rollout_and_opponent_swap(
     return {
         "rollout_num_envs": float(num_envs),
         "rollout_sps": rollout_sps,
+        "rollout_engine_sps": float(total_engine_steps / elapsed_sp),
+        "rollout_nontrivial_sps": float(total_decisions / elapsed_sp),
+        "rollout_elapsed_sec": float(elapsed_sp),
+        "rollout_sampled_steps": float(total_env_steps),
+        "rollout_engine_steps": float(total_engine_steps),
+        "rollout_nontrivial_steps": float(total_decisions),
+        "rollout_auto_skip_forced": float(rollout_cfg.auto_skip_forced),
         "swap_steady_sec": t_steady,
         "swap_pytree_sec": t_swap,
         "swap_overhead_frac": float(swap_overhead_frac),
         "swap_recompiles": float(recompiled),
     }
+
+
+def tune_phase1_rollout(
+    model_cfg: ModelConfig,
+    rollout_cfg: RolloutConfig,
+    macro_phi_cfg: MacroPhiConfig,
+    model_params: Any,
+    macro_phi_params: Any,
+    *,
+    min_sps: float,
+    enable_tuning: bool,
+    verbose: bool = True,
+) -> Tuple[RolloutConfig, Any, jax.Array, Callable, Dict[str, float], list[dict[str, Any]]]:
+    """Measure TPU workload variants before training; never relax the SPS gate.
+
+    First measure the requested configuration. If needed compare both skip
+    modes at the requested width and at 128 (within the configured bound).
+    Forced decisions stay masked regardless of the selected mode. All timings
+    include feature/cache production and batched privileged critic inference.
+    """
+    modes = [(rollout_cfg.num_envs, rollout_cfg.auto_skip_forced)]
+    if enable_tuning:
+        modes.append((rollout_cfg.num_envs, not rollout_cfg.auto_skip_forced))
+        if rollout_cfg.max_tuned_envs > rollout_cfg.num_envs:
+            modes.extend([(rollout_cfg.max_tuned_envs, False), (rollout_cfg.max_tuned_envs, True)])
+    reports: list[dict[str, Any]] = []
+    best = None
+    for width, skip in dict.fromkeys(modes):
+        candidate = replace(rollout_cfg, num_envs=width, auto_skip_forced=skip)
+        try:
+            actual, state, rng, fn = run_rollout_with_oom_fallback(
+                model_cfg,
+                candidate,
+                macro_phi_cfg,
+                model_params,
+                macro_phi_params,
+                seed=candidate.seed,
+                verbose=verbose,
+                complete_games=True,
+            )
+            candidate = replace(candidate, num_envs=actual)
+            metrics = benchmark_rollout_and_opponent_swap(
+                model_cfg,
+                candidate,
+                macro_phi_cfg,
+                model_params,
+                macro_phi_params,
+                num_envs=actual,
+                env_state=state,
+                rng_key=rng,
+                selfplay_rollout_fn=fn,
+                n_timed_iters=3 if enable_tuning else 1,
+                verbose=verbose,
+            )
+        except Exception as exc:
+            if not _is_compile_oom(exc):
+                raise
+            reports.append({"requested_envs": width, "auto_skip_forced": skip, "error": str(exc)})
+            continue
+        reports.append({"requested_envs": width, "num_envs": actual, "auto_skip_forced": skip, **metrics})
+        if best is None or metrics["rollout_sps"] > best[4]["rollout_sps"]:
+            best = (candidate, state, rng, fn, metrics)
+        # A passing mode must include the PyTree switch contract as well.
+        if (
+            metrics["rollout_sps"] >= min_sps
+            and metrics["swap_recompiles"] == 0
+            and metrics["swap_overhead_frac"] <= 0.05
+            and actual >= 64
+        ):
+            best = (candidate, state, rng, fn, metrics)
+            break
+    if best is None:
+        raise RuntimeError("No Phase 1 rollout configuration compiled; inspect the accelerator memory report")
+    if verbose:
+        print(
+            f"[Phase1:Tune] selected num_envs={best[0].num_envs} auto_skip_forced={best[0].auto_skip_forced} "
+            f"sampled_sps={best[4]['rollout_sps']:,.1f} "
+            f"engine_sps={best[4]['rollout_engine_sps']:,.1f} "
+            f"nontrivial_sps={best[4]['rollout_nontrivial_sps']:,.1f}",
+            flush=True,
+        )
+    return *best, reports

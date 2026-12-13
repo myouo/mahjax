@@ -69,7 +69,7 @@ class DuplicateEvalConfig:
 
     num_walls: int = 128
     max_kyokus_per_wall: int = 24  # Covers renchan/exhaustive-draw marathons
-    max_steps_per_game: int = 2400
+    max_steps_per_game: int = 6000  # auto_skip_forced=False counts forced draws; match complete-game safety limit
     chunk_walls: int = 16  # 16 * 4 = 64 lanes per launch; auto-halves on TPU compile OOM
     temperature: float = 1.0
     greedy: bool = False  # Independent stochastic rotations have an empirically measured SE.

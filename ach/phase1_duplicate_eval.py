@@ -129,23 +129,18 @@ def _expand_wall_batch(x: jnp.ndarray, num_players: int = NUM_PLAYERS) -> jnp.nd
     return jnp.repeat(x[:, None], num_players, axis=1).reshape((x.shape[0] * num_players,) + x.shape[1:])
 
 
-@lru_cache(maxsize=8)
-def build_duplicate_eval_chunk_fn(
+@lru_cache(maxsize=4)
+def _build_duplicate_eval_chunk_fn_cached(
     model_cfg: ModelConfig,
-    dup_cfg: DuplicateEvalConfig,
-    *,
-    single_policy: bool = False,
+    temperature: float,
+    greedy: bool,
+    max_steps: int,
+    rank_points: Tuple[float, ...],
+    single_policy: bool,
 ) -> Callable[
     [Any, Any, jnp.ndarray, jnp.ndarray, jnp.ndarray],
     Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray]],
 ]:
-    """Compile a zero-recompile `@jax.jit` 1v3 fixed-wall duplicate chunk evaluator.
-
-    Args:
-        single_policy: When True (self-check `cand_params is base_params`), runs a single
-            batched `model.apply` per step (~2x faster on TPU v5e-1). When False, runs both
-            `cand_params` and `base_params` (both passed as JAX PyTree args -> zero recompile).
-    """
     model = SovereignNextNet(cfg=model_cfg)
     env = mahjax.make(
         "red_4p",
@@ -154,10 +149,8 @@ def build_duplicate_eval_chunk_fn(
         round_end="auto",
         auto_skip_forced=False,  # Round-deal keys must never be folded by hidden forced actions.
     )
-    temp = jnp.float32(max(float(dup_cfg.temperature), 1e-4))
-    greedy = bool(dup_cfg.greedy)
-    max_steps = int(dup_cfg.max_steps_per_game)
-    rank_pts_arr = jnp.asarray(dup_cfg.rank_points, dtype=jnp.float32)
+    temp = jnp.float32(max(float(temperature), 1e-4))
+    rank_pts_arr = jnp.asarray(rank_points, dtype=jnp.float32)
 
     @jax.jit
     def _run_chunk(
@@ -218,6 +211,7 @@ def build_duplicate_eval_chunk_fn(
                     spatial_obs=pub["spatial_obs"],
                     event_tokens=pub["event_tokens"],
                     event_mask=pub["event_mask"],
+                    policy_and_backbone_only=True,
                 )["policy_logits"].astype(jnp.float32)
             else:
                 logits_c = model.apply(
@@ -225,12 +219,14 @@ def build_duplicate_eval_chunk_fn(
                     spatial_obs=pub["spatial_obs"],
                     event_tokens=pub["event_tokens"],
                     event_mask=pub["event_mask"],
+                    policy_and_backbone_only=True,
                 )["policy_logits"].astype(jnp.float32)
                 logits_b = model.apply(
                     base_params,
                     spatial_obs=pub["spatial_obs"],
                     event_tokens=pub["event_tokens"],
                     event_mask=pub["event_mask"],
+                    policy_and_backbone_only=True,
                 )["policy_logits"].astype(jnp.float32)
                 logits = jnp.where((cp == cand_seats)[:, None], logits_c, logits_b)
 
@@ -370,6 +366,33 @@ def build_duplicate_eval_chunk_fn(
         return cand_rank.reshape(shape), cand_pt.reshape(shape), totals
 
     return _run_chunk
+
+
+def build_duplicate_eval_chunk_fn(
+    model_cfg: ModelConfig,
+    dup_cfg: DuplicateEvalConfig,
+    *,
+    single_policy: bool = False,
+) -> Callable[
+    [Any, Any, jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray]],
+]:
+    """Compile a zero-recompile `@jax.jit` 1v3 fixed-wall duplicate chunk evaluator.
+
+    Caches strictly on compile-time kernel parameters so independent and coupled
+    (`common_play_keys=True`) evaluations share one compiled XLA executable.
+    """
+    return _build_duplicate_eval_chunk_fn_cached(
+        model_cfg=model_cfg,
+        temperature=float(dup_cfg.temperature),
+        greedy=bool(dup_cfg.greedy),
+        max_steps=int(dup_cfg.max_steps_per_game),
+        rank_points=tuple(float(x) for x in dup_cfg.rank_points),
+        single_policy=bool(single_policy),
+    )
+
+
+build_duplicate_eval_chunk_fn.cache_clear = _build_duplicate_eval_chunk_fn_cached.cache_clear  # type: ignore[attr-defined]
 
 
 def paired_wall_bootstrap(

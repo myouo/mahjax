@@ -524,6 +524,7 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                     spatial_obs=enc["spatial_obs"],
                     event_tokens=enc["event_tokens"],
                     event_mask=enc["event_mask"],
+                    policy_and_backbone_only=True,
                 )["policy_logits"]
                 pol_logits = jnp.where((cp == learner_seats)[:, None], pol_logits, opp_logits)
             pol_logits = pol_logits / temp
@@ -583,11 +584,12 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 None,
             )
 
-            # Win & deal-in indicators for GAE probe diagnostics (triple-ron excluded).
-            is_ron = acts == Action.RON
+            # Win & deal-in indicators for GAE probe diagnostics (triple-ron and
+            # held terminal lanes excluded so padded steps never void real rounds).
+            is_ron = valid_step & (acts == Action.RON)
             is_triple_ron = is_ron & (jnp.sum(st.pending_winners.astype(jnp.int32), axis=-1) >= 2)
             is_valid_ron = is_ron & ~is_triple_ron
-            is_win_actor = ((acts == Action.TSUMO) | is_valid_ron).astype(jnp.bool_)
+            is_win_actor = (valid_step & ((acts == Action.TSUMO) | is_valid_ron)).astype(jnp.bool_)
             deal_in_seat = jnp.where(is_valid_ron, st.round_state.last_player.astype(jnp.int32), jnp.int32(-1)).astype(
                 jnp.int8
             )
@@ -599,6 +601,7 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 else raw_next
             )
 
+            macro_table_before = jax.vmap(encode_macro_features_from_state)(clean_st)
             item: Dict[str, jnp.ndarray] = {
                 "valid_step": valid_step,
                 "engine_steps": engine_steps.astype(jnp.int32),
@@ -614,8 +617,8 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 "done_hanchan": done_han,
                 "done_kyoku": done_kyo,
                 "round_num": enc["round_num"].astype(jnp.int8),
-                "macro_before": jax.vmap(encode_macro_features_from_state)(clean_st)[jnp.arange(e_size), cp],
-                "macro_table_before": jax.vmap(encode_macro_features_from_state)(clean_st),
+                "macro_before": macro_table_before[jnp.arange(e_size), cp],
+                "macro_table_before": macro_table_before,
                 "opening_step": clean_st.round_state.round_step == 0,
                 "is_win_actor": is_win_actor,
                 "triple_ron": is_triple_ron,
@@ -660,9 +663,17 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
             flat = {}
             for key in cache_keys:
                 x = traj[key].reshape((n,) + traj[key].shape[2:])
-                flat[key] = jnp.pad(x, [(0, padded - n)] + [(0, 0)] * (x.ndim - 1)).reshape(
-                    (padded // batch, batch) + x.shape[1:]
+                if padded > n:
+                    x = jnp.pad(x, [(0, padded - n)] + [(0, 0)] * (x.ndim - 1))
+                flat[key] = x.reshape((padded // batch, batch) + x.shape[1:])
+
+            def _single_hand_shanten(h):
+                raw_normal = Shanten.normal(h)
+                raw_closed = jnp.minimum(
+                    raw_normal,
+                    jnp.minimum(Shanten.seven_pairs(h), Shanten.thirteen_orphan(h)),
                 )
+                return raw_normal - 1, raw_closed - 1
 
             def _critic_batch(_, x):
                 public = model.apply(
@@ -673,36 +684,39 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 )
                 out = model.apply(
                     model_params,
-                    student_input=public["critic_student_input"],
+                    student_input=None,
                     h_pub=x["critic_h_pub"],
                     h_spatial=x["critic_h_spatial"],
                     public_spatial=x["critic_public_spatial"],
                     priv_opp_hands=x["priv_opp_hands"],
                     priv_opp_red=x["priv_opp_red"],
                     priv_live_wall=x["priv_live_wall"],
+                    include_student=False,
                     method=model.critic_from_cache,
                 )
                 counts = jnp.sum(x["priv_opp_hands"], axis=-1).astype(jnp.int32)
                 flattened = counts.reshape(-1, 34)
-                normal = jax.vmap(lambda h: Shanten.normal(h) - 1)(flattened).reshape(-1, 3)
-                closed = jax.vmap(Shanten.number)(flattened).reshape(-1, 3)
+                normal, closed = jax.vmap(_single_hand_shanten)(flattened)
+                normal = normal.reshape(-1, 3)
+                closed = closed.reshape(-1, 3)
                 tp = (jnp.where(x["opp_meld_counts"] > 0, normal, closed) == 0).astype(jnp.uint8)
-                return None, (
-                    jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1),
-                    tp,
-                    public["critic_student_input"],
-                    jax.nn.softmax(public["student_rank_logits"].astype(jnp.float32), axis=-1),
-                )
+                tea_p = jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
+                stu_p = jax.nn.softmax(public["student_rank_logits"].astype(jnp.float32), axis=-1)
+                if retain_critic_cache:
+                    return None, (tea_p, tp, public["critic_student_input"], stu_p)
+                return None, (tea_p, tp, stu_p)
 
-            _, (teacher_batches, tenpai_batches, student_inputs, student_batches) = jax.lax.scan(
-                _critic_batch, None, flat
-            )
+            _, batch_outs = jax.lax.scan(_critic_batch, None, flat)
+            if retain_critic_cache:
+                teacher_batches, tenpai_batches, student_inputs, student_batches = batch_outs
+                traj["critic_student_input"] = student_inputs.reshape((padded,) + student_inputs.shape[2:])[:n].reshape(
+                    (t_steps, e_size) + student_inputs.shape[2:]
+                )
+            else:
+                teacher_batches, tenpai_batches, student_batches = batch_outs
             traj["teacher_prob"] = teacher_batches.reshape(-1, 4)[:n].reshape(t_steps, e_size, 4)
             traj["opp_tenpai"] = tenpai_batches.reshape(-1, 3)[:n].reshape(t_steps, e_size, 3)
             traj["student_prob"] = student_batches.reshape(-1, 4)[:n].reshape(t_steps, e_size, 4)
-            traj["critic_student_input"] = student_inputs.reshape((padded,) + student_inputs.shape[2:])[:n].reshape(
-                (t_steps, e_size) + student_inputs.shape[2:]
-            )
         if not retain_critic_cache:
             for key in list(traj):
                 if key.startswith("critic_"):
@@ -711,72 +725,75 @@ def build_phase1_selfplay_rollout_fn(  # noqa: C901 - static scan/cache/bootstra
                 for key in ("priv_opp_hands", "priv_opp_red", "priv_live_wall", "opp_tenpai"):
                     traj.pop(key, None)
 
-        # Tail continuation is used only by truncated-rollout callers. Complete
-        # training games and independent validation need no critic bootstrap.
-        def _tail_cond(carry):
-            _, _, _, _, known, steps = carry
-            return jnp.any(~known) & (steps < rollout_cfg.bootstrap_max_steps)
-
-        def _tail_body(carry):
-            st, key, tea_all, stu_all, known, steps = carry
-            key, ka, ks = jax.random.split(key, 3)
-            enc = jax.vmap(encode_full_phase0_step)(jax.vmap(clean_auto_reset_state)(st))
-            enc["spatial_obs"] = enc["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
-            cp = st.current_player.astype(jnp.int32)
-            idx = jnp.arange(e_size)
-            out = model.apply(
-                model_params,
-                spatial_obs=enc["spatial_obs"],
-                event_tokens=enc["event_tokens"],
-                event_mask=enc["event_mask"],
-                priv_opp_hands=enc["priv_opp_hands"],
-                priv_opp_red=enc["priv_opp_red"],
-                priv_live_wall=enc["priv_live_wall"],
-            )
-            tea = jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
-            stu = jax.nn.softmax(out["student_rank_logits"].astype(jnp.float32), axis=-1)
-            decision = jnp.sum(enc["legal_mask"], axis=-1) > 1
-            take = ~known[idx, cp] & decision & ~st.terminated & ~st.truncated
-            tea_all = tea_all.at[idx, cp].set(jnp.where(take[:, None], tea, tea_all[idx, cp]))
-            stu_all = stu_all.at[idx, cp].set(jnp.where(take[:, None], stu, stu_all[idx, cp]))
-            known = known.at[idx, cp].set(known[idx, cp] | take)
-            logits = out["policy_logits"].astype(jnp.float32)
-            if with_opponents:
-                opp_logits = model.apply(
-                    opp_params,
-                    spatial_obs=enc["spatial_obs"],
-                    event_tokens=enc["event_tokens"],
-                    event_mask=enc["event_mask"],
-                )["policy_logits"]
-                logits = jnp.where((cp == learner_seats)[:, None], logits, opp_logits)
-            acts = jax.vmap(jax.random.categorical)(
-                jax.random.split(ka, e_size), jnp.where(enc["legal_mask"], logits / temp, NEG_INF)
-            ).astype(jnp.int32)
-            nxt = jax.vmap(env.step)(st, acts, jax.random.split(ks, e_size))
-            ranks = compute_all_seat_ranks(nxt.round_state.score, nxt.round_state.init_wind)
-            terminal = nxt.terminated[:, None] & ~known
-            oh = jax.nn.one_hot(ranks, 4, dtype=jnp.float32)
-            tea_all = jnp.where(terminal[:, :, None], oh, tea_all)
-            stu_all = jnp.where(terminal[:, :, None], oh, stu_all)
-            known |= terminal
-            return nxt, key, tea_all, stu_all, known, steps + 1
-
+        # Tail continuation is used only by truncated-rollout callers (`auto_reset=True`).
+        # Skip tracing/compiling `_tail_body` completely when `auto_reset=False`,
+        # avoiding a duplicate compiled env.step + full-model graph on TPU.
         initial_done = final_st.terminated[:, None]
         initial_ranks = compute_all_seat_ranks(final_st.round_state.score, final_st.round_state.init_wind)
         initial_probs = jnp.where(initial_done[:, :, None], jax.nn.one_hot(initial_ranks, 4), 0.25)
-        initial_known = jnp.broadcast_to(initial_done, (e_size, 4))
-        if not auto_reset:
-            # Complete-game validation needs no bootstrap; all retained targets
-            # are actual terminal labels.
-            initial_known = jnp.ones_like(initial_known)
-        _, _, tea_all, stu_all, known, _ = jax.lax.while_loop(
-            _tail_cond,
-            _tail_body,
-            (final_st, jax.random.fold_in(final_k, 31337), initial_probs, initial_probs, initial_known, jnp.int32(0)),
-        )
-        traj["last_teacher_prob_all"] = tea_all
-        traj["last_student_prob_all"] = stu_all
-        traj["bootstrap_valid"] = jnp.all(known) & ~jnp.any(final_st.truncated)
+        if auto_reset:
+            def _tail_cond(carry):
+                _, _, _, _, known, steps = carry
+                return jnp.any(~known) & (steps < rollout_cfg.bootstrap_max_steps)
+
+            def _tail_body(carry):
+                st, key, tea_all, stu_all, known, steps = carry
+                key, ka, ks = jax.random.split(key, 3)
+                enc = jax.vmap(encode_full_phase0_step)(jax.vmap(clean_auto_reset_state)(st))
+                enc["spatial_obs"] = enc["spatial_obs"].astype(jnp.float16).astype(jnp.float32)
+                cp = st.current_player.astype(jnp.int32)
+                idx = jnp.arange(e_size)
+                out = model.apply(
+                    model_params,
+                    spatial_obs=enc["spatial_obs"],
+                    event_tokens=enc["event_tokens"],
+                    event_mask=enc["event_mask"],
+                    priv_opp_hands=enc["priv_opp_hands"],
+                    priv_opp_red=enc["priv_opp_red"],
+                    priv_live_wall=enc["priv_live_wall"],
+                )
+                tea = jax.nn.softmax(out["teacher_rank_logits"].astype(jnp.float32), axis=-1)
+                stu = jax.nn.softmax(out["student_rank_logits"].astype(jnp.float32), axis=-1)
+                decision = jnp.sum(enc["legal_mask"], axis=-1) > 1
+                take = ~known[idx, cp] & decision & ~st.terminated & ~st.truncated
+                tea_all = tea_all.at[idx, cp].set(jnp.where(take[:, None], tea, tea_all[idx, cp]))
+                stu_all = stu_all.at[idx, cp].set(jnp.where(take[:, None], stu, stu_all[idx, cp]))
+                known = known.at[idx, cp].set(known[idx, cp] | take)
+                logits = out["policy_logits"].astype(jnp.float32)
+                if with_opponents:
+                    opp_logits = model.apply(
+                        opp_params,
+                        spatial_obs=enc["spatial_obs"],
+                        event_tokens=enc["event_tokens"],
+                        event_mask=enc["event_mask"],
+                        policy_and_backbone_only=True,
+                    )["policy_logits"]
+                    logits = jnp.where((cp == learner_seats)[:, None], logits, opp_logits)
+                acts = jax.vmap(jax.random.categorical)(
+                    jax.random.split(ka, e_size), jnp.where(enc["legal_mask"], logits / temp, NEG_INF)
+                ).astype(jnp.int32)
+                nxt = jax.vmap(env.step)(st, acts, jax.random.split(ks, e_size))
+                ranks = compute_all_seat_ranks(nxt.round_state.score, nxt.round_state.init_wind)
+                terminal = nxt.terminated[:, None] & ~known
+                oh = jax.nn.one_hot(ranks, 4, dtype=jnp.float32)
+                tea_all = jnp.where(terminal[:, :, None], oh, tea_all)
+                stu_all = jnp.where(terminal[:, :, None], oh, stu_all)
+                known |= terminal
+                return nxt, key, tea_all, stu_all, known, steps + 1
+
+            initial_known = jnp.broadcast_to(initial_done, (e_size, 4))
+            _, _, tea_all, stu_all, known, _ = jax.lax.while_loop(
+                _tail_cond,
+                _tail_body,
+                (final_st, jax.random.fold_in(final_k, 31337), initial_probs, initial_probs, initial_known, jnp.int32(0)),
+            )
+            traj["last_teacher_prob_all"] = tea_all
+            traj["last_student_prob_all"] = stu_all
+            traj["bootstrap_valid"] = jnp.all(known) & ~jnp.any(final_st.truncated)
+        else:
+            traj["last_teacher_prob_all"] = initial_probs
+            traj["last_student_prob_all"] = initial_probs
+            traj["bootstrap_valid"] = ~jnp.any(final_st.truncated)
         return final_st, final_k, traj
 
     return _rollout
@@ -829,12 +846,14 @@ def build_phase1_multi_seat_rollout_fn(
                 spatial_obs=pub["spatial_obs"],
                 event_tokens=pub["event_tokens"],
                 event_mask=pub["event_mask"],
+                policy_and_backbone_only=True,
             )["policy_logits"].astype(jnp.float32)
             logits_opp = model.apply(
                 opp_params,
                 spatial_obs=pub["spatial_obs"],
                 event_tokens=pub["event_tokens"],
                 event_mask=pub["event_mask"],
+                policy_and_backbone_only=True,
             )["policy_logits"].astype(jnp.float32)
 
             is_learner = cp == learner_seats
@@ -1013,6 +1032,7 @@ def tune_phase1_rollout(
     *,
     min_sps: float,
     enable_tuning: bool,
+    n_timed_iters: Optional[int] = None,
     verbose: bool = True,
 ) -> Tuple[RolloutConfig, Any, jax.Array, Callable, Dict[str, float], list[dict[str, Any]]]:
     """Measure TPU workload variants before training; never relax the SPS gate.
@@ -1027,9 +1047,13 @@ def tune_phase1_rollout(
         modes.append((rollout_cfg.num_envs, not rollout_cfg.auto_skip_forced))
         if rollout_cfg.max_tuned_envs > rollout_cfg.num_envs:
             modes.extend([(rollout_cfg.max_tuned_envs, False), (rollout_cfg.max_tuned_envs, True)])
+    timed_iters = int(n_timed_iters) if n_timed_iters is not None else (3 if enable_tuning else 1)
     reports: list[dict[str, Any]] = []
     best = None
     for width, skip in dict.fromkeys(modes):
+        # Release previously compiled rollout candidates from the LRU cache so
+        # multiple TPU executables do not accumulate in HBM during tuning.
+        build_phase1_selfplay_rollout_fn.cache_clear()
         candidate = replace(rollout_cfg, num_envs=width, auto_skip_forced=skip)
         try:
             actual, state, rng, fn = run_rollout_with_oom_fallback(
@@ -1053,7 +1077,7 @@ def tune_phase1_rollout(
                 env_state=state,
                 rng_key=rng,
                 selfplay_rollout_fn=fn,
-                n_timed_iters=3 if enable_tuning else 1,
+                n_timed_iters=timed_iters,
                 verbose=verbose,
             )
         except Exception as exc:
@@ -1075,6 +1099,11 @@ def tune_phase1_rollout(
             break
     if best is None:
         raise RuntimeError("No Phase 1 rollout configuration compiled; inspect the accelerator memory report")
+    # Keep the winning executable cached if it was the last compiled candidate;
+    # otherwise drop the non-winning tail executable before training starts.
+    last_mode = (reports[-1].get("num_envs"), reports[-1].get("auto_skip_forced")) if reports else None
+    if last_mode != (best[0].num_envs, best[0].auto_skip_forced):
+        build_phase1_selfplay_rollout_fn.cache_clear()
     if verbose:
         print(
             f"[Phase1:Tune] selected num_envs={best[0].num_envs} auto_skip_forced={best[0].auto_skip_forced} "

@@ -1086,3 +1086,211 @@ def test_training_decision_capacity_independent_of_tuned_rollout_width():
     wide = replace(cfg, rollout=replace(cfg.rollout, num_envs=128, auto_skip_forced=False))
     assert wide.warmup.train_decisions_per_update == cfg.warmup.train_decisions_per_update == 65536
     assert wide.warmup.target_protocol_version == cfg.warmup.target_protocol_version == 3
+
+
+def test_auto_reset_false_skips_tracing_dead_tail_while_loop():
+    from ach.phase1_rollout import build_phase1_selfplay_rollout_fn
+
+    tcfg = Phase1Config.tiny()
+    tmcfg = Phase0Config.tiny().model
+    env = mahjax.make("red_4p", round_mode="half", observe_type="dict", round_end="auto", auto_skip_forced=True)
+    st = jax.vmap(env.init)(jax.random.split(jax.random.PRNGKey(0), 2))
+    p = init_sovereign_next_params(jax.random.PRNGKey(1), tmcfg)
+    mp = init_macro_phi_params(jax.random.PRNGKey(2), tcfg.macro_phi)
+    fn = build_phase1_selfplay_rollout_fn(
+        tmcfg,
+        tcfg.rollout,
+        tcfg.macro_phi,
+        num_envs=2,
+        rollout_steps=2,
+        return_training_obs=False,
+        auto_reset=False,
+        retain_critic_cache=True,
+    )
+    jaxpr = jax.make_jaxpr(fn._fun)(st, jax.random.PRNGKey(3), p, mp)
+    while_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "while"]
+    assert while_eqns == [], f"dead tail while_loop must not be traced when auto_reset=False, got {len(while_eqns)}"
+
+
+def test_bf16_spatial_cache_and_teacher_only_cache_path():
+    cfg = replace(Phase0Config.tiny().model, compute_dtype="bfloat16")
+    model = SovereignNextNet(cfg)
+    params = init_sovereign_next_params(jax.random.PRNGKey(88), cfg)
+    inputs = dict(
+        spatial_obs=jax.random.normal(jax.random.PRNGKey(89), (2, 34, 104)),
+        event_tokens=jnp.zeros((2, 120, 6), jnp.int8),
+        event_mask=jnp.ones((2, 120), bool),
+        priv_opp_hands=jnp.ones((2, 3, 34, 4)),
+        priv_opp_red=jnp.zeros((2, 3, 34, 1)),
+        priv_live_wall=jnp.ones((2, 34, 4)),
+    )
+    policy = model.apply(
+        params,
+        spatial_obs=inputs["spatial_obs"],
+        event_tokens=inputs["event_tokens"],
+        event_mask=inputs["event_mask"],
+        policy_and_backbone_only=True,
+    )
+    assert policy["critic_h_spatial"].dtype == jnp.bfloat16
+    assert policy["critic_public_spatial"].dtype == jnp.bfloat16
+    assert policy["h_pub"].dtype == jnp.float32
+    full = model.apply(params, **inputs, return_critic_cache=True, freeze_backbone=True)
+    teacher_only = model.apply(
+        params,
+        student_input=None,
+        h_pub=policy["h_pub"],
+        h_spatial=policy["critic_h_spatial"],
+        public_spatial=policy["critic_public_spatial"],
+        priv_opp_hands=inputs["priv_opp_hands"],
+        priv_opp_red=inputs["priv_opp_red"],
+        priv_live_wall=inputs["priv_live_wall"],
+        include_student=False,
+        method=model.critic_from_cache,
+    )
+    assert "student_rank_logits" not in teacher_only
+    np.testing.assert_allclose(teacher_only["teacher_rank_logits"], full["teacher_rank_logits"], atol=2e-6, rtol=1e-6)
+    np.testing.assert_allclose(
+        teacher_only["teacher_tenpai_logits"], full["teacher_tenpai_logits"], atol=2e-6, rtol=1e-6
+    )
+
+
+def test_duplicate_eval_reuses_compiled_kernel_and_safety_limit():
+    from ach.phase1_duplicate_eval import build_duplicate_eval_chunk_fn
+
+    prod_cfg = Phase1Config()
+    assert prod_cfg.dup_eval.max_steps_per_game >= 6000
+    mcfg = Phase0Config.tiny().model
+    fn_indep = build_duplicate_eval_chunk_fn(mcfg, prod_cfg.dup_eval, single_policy=True)
+    fn_coupled = build_duplicate_eval_chunk_fn(
+        mcfg, replace(prod_cfg.dup_eval, common_play_keys=True), single_policy=True
+    )
+    assert fn_indep is fn_coupled
+
+
+def test_microbatch_critic_loss_matches_full_minibatch():
+    from ach.phase1_trainer import compute_phase1_critic_loss
+
+    w_cfg = Phase1Config.tiny().warmup
+    rng = jax.random.PRNGKey(99)
+    k1, k2, k3 = jax.random.split(rng, 3)
+    out = {
+        "teacher_rank_logits": jax.random.normal(k1, (8, 4)),
+        "student_rank_logits": jax.random.normal(k2, (8, 4)),
+        "teacher_tenpai_logits": jax.random.normal(k3, (8, 3)),
+    }
+    p_target = jnp.eye(4, dtype=jnp.float32)[jnp.arange(8) % 4]
+    opp_tenpai = (jnp.arange(24).reshape(8, 3) % 2).astype(jnp.uint8)
+    # Include padded zero-weight tail entries to test exact denominator sharing.
+    sample_weight = jnp.array([1, 1, 1, 1, 1, 0, 0, 0], dtype=jnp.bool_)
+
+    full_loss, full_m = compute_phase1_critic_loss(out, p_target, opp_tenpai, w_cfg, sample_weight)
+    mb_denom = jnp.maximum(jnp.sum(sample_weight.astype(jnp.float32)), 1.0)
+    acc_loss = jnp.float32(0.0)
+    acc_m = {k: jnp.float32(0.0) for k in full_m}
+    for sl in (slice(0, 4), slice(4, 8)):
+        sub_out = {k: v[sl] for k, v in out.items()}
+        l_sub, m_sub = compute_phase1_critic_loss(
+            sub_out, p_target[sl], opp_tenpai[sl], w_cfg, sample_weight[sl], weight_denom=mb_denom
+        )
+        acc_loss = acc_loss + l_sub
+        acc_m = {k: acc_m[k] + m_sub[k] for k in acc_m}
+    np.testing.assert_allclose(acc_loss, full_loss, atol=1e-6, rtol=1e-6)
+    for k in full_m:
+        np.testing.assert_allclose(acc_m[k], full_m[k], atol=1e-6, rtol=1e-6)
+
+
+def test_collect_complete_validation_oom_fallback(monkeypatch):
+    import ach.phase1_trainer as trainer
+
+    cfg = Phase1Config.tiny()
+    cfg = replace(
+        cfg,
+        rollout=replace(cfg.rollout, num_envs=4, rollout_steps=8),
+        warmup=replace(cfg.warmup, val_num_games=4, val_rollout_steps=16, val_max_steps=16),
+    )
+    attempts = []
+
+    class FakeState:
+        def __init__(self, n):
+            self.terminated = jnp.ones((n,), dtype=jnp.bool_)
+            self.truncated = jnp.zeros((n,), dtype=jnp.bool_)
+
+    monkeypatch.setattr(trainer, "_get_env_init_fn", lambda _skip: (lambda keys: FakeState(keys.shape[0])))
+    monkeypatch.setattr(
+        trainer,
+        "_encode_initial_public_obs",
+        lambda st: {
+            "spatial_obs": jnp.zeros((st.terminated.shape[0], 34, 104), jnp.float32),
+            "event_tokens": jnp.zeros((st.terminated.shape[0], 120, 6), jnp.int8),
+            "event_mask": jnp.zeros((st.terminated.shape[0], 120), jnp.bool_),
+        },
+    )
+
+    def fake_build(_mcfg, _rcfg, _mpcfg, *, num_envs, rollout_steps, **_kw):
+        def _fn(st, kr, _p, _mp):
+            attempts.append((num_envs, rollout_steps))
+            if rollout_steps > 8 or num_envs > 2:
+                raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory in HBM")
+            return (
+                st,
+                kr,
+                {
+                    "valid_step": jnp.ones((rollout_steps, num_envs), jnp.bool_),
+                    "nontrivial": jnp.ones((rollout_steps, num_envs), jnp.bool_),
+                    "current_player": jnp.zeros((rollout_steps, num_envs), jnp.int8),
+                    "teacher_prob": jnp.full((rollout_steps, num_envs, 4), 0.25, jnp.float32),
+                    "student_prob": jnp.full((rollout_steps, num_envs, 4), 0.25, jnp.float32),
+                    "done_hanchan": jnp.zeros((rollout_steps, num_envs), jnp.bool_).at[-1].set(True),
+                    "final_rank_all_oh": jnp.broadcast_to(jnp.eye(4, dtype=jnp.uint8), (rollout_steps, num_envs, 4, 4)),
+                    "deal_in_seat": jnp.full((rollout_steps, num_envs), -1, jnp.int8),
+                    "last_student_prob_all": jnp.full((num_envs, 4, 4), 0.25, jnp.float32),
+                },
+            )
+
+        return _fn
+
+    fake_build.cache_clear = lambda: None
+    monkeypatch.setattr(trainer, "build_phase1_selfplay_rollout_fn", fake_build)
+    res = trainer.collect_complete_validation(Phase0Config.tiny().model, {}, {}, cfg.macro_phi, cfg)
+    assert attempts[:3] == [(4, 16), (4, 8), (2, 8)]
+    assert res["effective_num_envs"] == 2
+    assert res["effective_rollout_steps"] == 8
+    assert res["timed_out_games"] == 0
+
+
+def test_train_phase1_pipeline_syncs_and_reports_on_value_error(tmp_path, monkeypatch):
+    import ach.phase1_notebook as nb
+
+    cfg = Phase1RunConfig(
+        out_dir=tmp_path / "run",
+        phase0_bundle_dir=tmp_path / "p0",
+        shard_dir=tmp_path / "shards",
+        raw_data_dir=tmp_path / "raw",
+        hf_repo="owner/phase1-test",
+        resume=False,
+    )
+    cfg.bundle_dir.mkdir(parents=True)
+    cfg.manifest_path.write_text(json.dumps({"gate_passed": False, "stage": "rollout_benchmark", "metrics": {}}))
+    events = []
+
+    class FakeUploader:
+        def __init__(self, _cfg):
+            pass
+
+        def start(self):
+            events.append("start")
+            return True
+
+        def stop(self):
+            events.append("stop")
+            return True
+
+        def sync_now(self, *, commit_message=None):
+            events.append(("sync", commit_message))
+
+    monkeypatch.setattr(nb, "_Phase1HFUploader", FakeUploader)
+    monkeypatch.setattr(nb, "_run_module", lambda *a, **k: (_ for _ in ()).throw(ValueError("below SPS gate")))
+    monkeypatch.setattr(nb, "show_phase1_report", lambda _cfg: events.append("report"))
+    with pytest.raises(ValueError, match="below SPS gate"):
+        nb.train_phase1_pipeline(cfg, hf_sync=True)
+    assert events == ["start", "stop", ("sync", "ACH Phase 1 interrupted sync"), "report"]

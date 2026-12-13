@@ -29,7 +29,6 @@ from ach.hf_sync import (
     restore_phase0_shards_from_hf,
 )
 from ach.notebook import (
-    CommandFailed,
     _format_bytes,
     _load_json,
     _module_args,
@@ -490,6 +489,7 @@ class _Phase1HFUploader:
     def __init__(self, cfg: Phase1RunConfig) -> None:
         self.cfg = cfg
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._last_sig: Optional[tuple] = None
 
@@ -500,11 +500,12 @@ class _Phase1HFUploader:
         )
 
     def sync_now(self, *, commit_message: Optional[str] = None) -> None:
-        sig = self._signature()
-        if not sig or sig == self._last_sig:
-            return
-        upload_phase1_bundle(self.cfg, commit_message=commit_message)
-        self._last_sig = sig
+        with self._lock:
+            sig = self._signature()
+            if not sig or sig == self._last_sig:
+                return
+            upload_phase1_bundle(self.cfg, commit_message=commit_message)
+            self._last_sig = sig
 
     def _loop(self) -> None:
         while not self._stop.wait(timeout=float(self.cfg.hf_sync_interval_sec)):
@@ -520,7 +521,7 @@ class _Phase1HFUploader:
         self._thread.start()
         return True
 
-    def stop(self, timeout: float = 30.0) -> bool:
+    def stop(self, timeout: float = 120.0) -> bool:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=timeout)
@@ -623,10 +624,10 @@ def train_phase1_pipeline(
         else:
             uploader = None
 
-    failed: Optional[CommandFailed] = None
+    failed: Optional[Exception] = None
     try:
         _run_module("ach.run_phase1", _module_args(cfg.train_argv()), dry_run=dry_run)
-    except CommandFailed as exc:
+    except Exception as exc:
         failed = exc
     except BaseException:
         if uploader is not None:
@@ -644,7 +645,10 @@ def train_phase1_pipeline(
 
     if failed is not None:
         if cfg.manifest_path.is_file():
-            show_phase1_report(cfg)
+            try:
+                show_phase1_report(cfg)
+            except Exception as report_exc:
+                print(f"[phase1] could not render manifest report ({type(report_exc).__name__}: {report_exc})")
         raise failed
     if dry_run:
         return {}

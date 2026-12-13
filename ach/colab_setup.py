@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_MIN_VERSIONS = {"flax": "0.12.12", "optax": "0.2.4"}
+_MIN_VERSIONS = {"flax": "0.12.12", "optax": "0.2.5"}
 
 
 def _version_tuple(text: str) -> tuple[int, ...]:

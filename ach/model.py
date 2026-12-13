@@ -456,8 +456,11 @@ class SovereignNextNet(nn.Module):
             return {
                 "policy_logits": policy_logits,
                 "h_pub": h_pub,
-                "critic_h_spatial": jax.lax.stop_gradient(h_spatial),
-                "critic_public_spatial": jax.lax.stop_gradient(sp_in_f32),
+                # Both spatial tensors are immediately cast to `cdtype` by
+                # `belief_tile_fc1` and `PrivObsEncoder`, so storing them in
+                # `cdtype` is bit-identical and halves rollout/reservoir HBM.
+                "critic_h_spatial": jax.lax.stop_gradient(h_spatial.astype(cdtype)),
+                "critic_public_spatial": jax.lax.stop_gradient(sp_in_f32.astype(cdtype)),
             }
 
         # 4B. Belief Head: Per-Tile Ownership [B, 34, 4] + Tenpai [B, 3] (fp32)
@@ -504,11 +507,12 @@ class SovereignNextNet(nn.Module):
         }
         if return_critic_cache:
             # Frozen public tensors can be computed once during collection and
-            # reused for all critic epochs. Never round cached activations: bf16
-            # tensors are lossless in fp32; LayerNorm outputs retain fp32 bits.
+            # reused for all critic epochs. `h_pub` and `critic_student_input`
+            # remain fp32; spatial tensors match `cdtype` (bit-identical in
+            # `PrivObsEncoder` and `belief_tile_fc1`, half HBM on TPU bf16).
             out["critic_student_input"] = jax.lax.stop_gradient(stu_in)
-            out["critic_h_spatial"] = jax.lax.stop_gradient(h_spatial)
-            out["critic_public_spatial"] = jax.lax.stop_gradient(sp_in_f32)
+            out["critic_h_spatial"] = jax.lax.stop_gradient(h_spatial.astype(cdtype))
+            out["critic_public_spatial"] = jax.lax.stop_gradient(sp_in_f32.astype(cdtype))
 
         # 4D. Teacher Value Head (Gradient Isolation Wall #2: sg on h_pub & h_spatial!)
         if priv_opp_hands is not None and priv_opp_red is not None and priv_live_wall is not None:
@@ -604,6 +608,8 @@ class SovereignNextNet(nn.Module):
         priv_opp_hands,
         priv_opp_red,
         priv_live_wall,
+        *,
+        include_student: bool = True,
     ) -> Dict[str, jnp.ndarray]:
         """Exact Phase 0 critic modules evaluated from frozen public features.
 
@@ -612,20 +618,25 @@ class SovereignNextNet(nn.Module):
         """
         cfg = self.cfg
         kw = compute_layer_kwargs(cfg.compute_dtype)
-        student_input, h_pub, h_spatial, public_spatial = jax.tree_util.tree_map(
-            jax.lax.stop_gradient, (student_input, h_pub, h_spatial, public_spatial)
+        h_pub, h_spatial, public_spatial = jax.tree_util.tree_map(
+            jax.lax.stop_gradient, (h_pub, h_spatial, public_spatial)
         )
-        stu = nn.gelu(
-            nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_5")(
-                nn.Dense(cfg.value_hidden_dim, name="student_val_fc1", **kw)(student_input)
+        out: Dict[str, jnp.ndarray] = {}
+        if include_student:
+            student_input = jax.lax.stop_gradient(student_input)
+            stu = nn.gelu(
+                nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_5")(
+                    nn.Dense(cfg.value_hidden_dim, name="student_val_fc1", **kw)(student_input)
+                )
             )
-        )
-        stu = nn.gelu(
-            nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_6")(
-                nn.Dense(cfg.value_hidden_dim // 2, name="student_val_fc2", **kw)(stu)
+            stu = nn.gelu(
+                nn.LayerNorm(dtype=jnp.float32, name="LayerNorm_6")(
+                    nn.Dense(cfg.value_hidden_dim // 2, name="student_val_fc2", **kw)(stu)
+                )
             )
-        )
-        stu_logits = nn.Dense(4, name="student_val_out", dtype=jnp.float32, param_dtype=jnp.float32)(stu)
+            out["student_rank_logits"] = nn.Dense(
+                4, name="student_val_out", dtype=jnp.float32, param_dtype=jnp.float32
+            )(stu)
         priv = PrivObsEncoder(
             channels=cfg.priv_channels,
             num_blocks=cfg.priv_blocks,
@@ -644,13 +655,13 @@ class SovereignNextNet(nn.Module):
                 nn.Dense(cfg.value_hidden_dim // 2, name="teacher_val_fc2", **kw)(tea)
             )
         )
-        return {
-            "student_rank_logits": stu_logits,
-            "teacher_rank_logits": nn.Dense(4, name="teacher_val_out", dtype=jnp.float32, param_dtype=jnp.float32)(tea),
-            "teacher_tenpai_logits": nn.Dense(3, name="teacher_tenpai_out", dtype=jnp.float32, param_dtype=jnp.float32)(
-                priv
-            ),
-        }
+        out["teacher_rank_logits"] = nn.Dense(
+            4, name="teacher_val_out", dtype=jnp.float32, param_dtype=jnp.float32
+        )(tea)
+        out["teacher_tenpai_logits"] = nn.Dense(
+            3, name="teacher_tenpai_out", dtype=jnp.float32, param_dtype=jnp.float32
+        )(priv)
+        return out
 
 
 def init_sovereign_next_params(

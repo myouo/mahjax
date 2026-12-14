@@ -456,3 +456,36 @@ def test_phase1_upload_signature_tolerates_publication_during_enumeration(tmp_pa
     monkeypatch.setattr(phase1, "_matching_files", lambda *args: [vanished, good, staging])
     signature = phase1._Phase1HFUploader(cfg)._signature()
     assert len(signature) == 1 and signature[0][0] == "macro_phi.pkl"
+
+
+def test_colab_hf_token_cached_across_idle_timeout(monkeypatch):
+    import sys
+    import types
+
+    import ach.hf_sync as hf_sync
+    import mahjong_rl.data.hf_sync as base_hf
+
+    monkeypatch.setattr(base_hf, "resolve_hf_token", lambda **kwargs: None)
+    hf_sync._COLAB_SECRET_CACHE.clear()
+    calls = {"n": 0}
+
+    def fake_get(name):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "hf_colab_cached_secret"
+        raise TimeoutError("Requesting secret HF_TOKEN timed out")
+
+    fake_google = types.ModuleType("google")
+    fake_colab = types.ModuleType("google.colab")
+    fake_userdata = types.SimpleNamespace(get=fake_get)
+    fake_colab.userdata = fake_userdata
+    fake_google.colab = fake_colab
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+    try:
+        assert hf_sync.resolve_hf_token(secret_name="HF_TOKEN") == "hf_colab_cached_secret"
+        # Second call (e.g. from background upload thread after Colab UI idles) uses cache.
+        assert hf_sync.resolve_hf_token(secret_name="HF_TOKEN") == "hf_colab_cached_secret"
+        assert calls["n"] == 1
+    finally:
+        hf_sync._COLAB_SECRET_CACHE.clear()

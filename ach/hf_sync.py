@@ -28,6 +28,9 @@ class ShardRepoError(RuntimeError):
     """The HF shard repo cannot be restored safely (missing manifests/access)."""
 
 
+_COLAB_SECRET_CACHE: Dict[str, str] = {}
+
+
 def resolve_hf_token(token: Optional[str] = None, secret_name: str = "HF_TOKEN") -> Optional[str]:
     """Resolve a token from explicit arg, env, Kaggle Secrets, Colab Secrets, or HF cache."""
     from mahjong_rl.data.hf_sync import resolve_hf_token as _base_resolve
@@ -35,11 +38,20 @@ def resolve_hf_token(token: Optional[str] = None, secret_name: str = "HF_TOKEN")
     resolved = _base_resolve(token=token, secret_name=secret_name)
     if resolved:
         return resolved
+    # Colab's `userdata.get()` IPC times out from background threads or once the
+    # browser tab goes idle. Cache a token fetched on the active UI thread for
+    # the lifetime of this kernel so periodic and final HF syncs keep working.
+    cached = _COLAB_SECRET_CACHE.get(secret_name)
+    if cached:
+        return cached
     try:
         from google.colab import userdata  # type: ignore
 
         value = userdata.get(secret_name)
-        return str(value).strip() if value else None
+        cleaned = str(value).strip() if value else None
+        if cleaned:
+            _COLAB_SECRET_CACHE[secret_name] = cleaned
+        return cleaned
     except Exception:
         return None
 

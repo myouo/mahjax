@@ -86,14 +86,15 @@ class WarmupTrainConfig:
 
     num_updates: int = 80  # Initial budget; runtime and convergence must be measured.
     num_minibatches: int = 16
-    update_epochs: int = 2
-    learning_rate: float = 3e-4
-    min_learning_rate: float = 3e-5
+    update_epochs: int = 1  # Single pass per complete-hanchan batch avoids memorizing 128-256 game noise.
+    learning_rate: float = 8e-5  # Gentle fine-tuning preserves Phase 0 EMA calibration on frozen h_pub.
+    min_learning_rate: float = 5e-6
     warmup_updates: int = 10
     adam_b1: float = 0.9
     adam_b2: float = 0.98
     weight_decay: float = 1e-4
     grad_clip_norm: float = 0.5
+    critic_ema_decay: float = 0.90  # Polyak EMA strictly on critic leaves (frozen leaves stay 0-bit drift).
     # Simplex TD(lambda) & Rao-Blackwell blending weights
     lambda_v: float = 0.95
     alpha_rb_east: float = 0.0  # v3 uses terminal supervision until independent ablation supports macro shrinkage.
@@ -104,7 +105,7 @@ class WarmupTrainConfig:
     student_distill_weight: float = 0.25
     teacher_tenpai_aux_weight: float = 0.05
     target_protocol_version: int = 3
-    train_hanchans_per_update: int = 128
+    train_hanchans_per_update: int = 256  # 2x independent hanchan outcomes per update at fixed 65,536 reservoir cap.
     train_decisions_per_update: int = 65_536
     complete_game_max_steps: int = 6000
     terminal_target_weight: float = 0.75
@@ -115,10 +116,10 @@ class WarmupTrainConfig:
     gae_rank_points: Tuple[float, float, float, float] = NORMALIZED_7D_POINTS
     # Validation rollout & logging
     val_rollout_steps: int = 512
-    val_num_games: int = 128
+    val_num_games: int = 256  # >= min_val_hanchans (128); lowers paired bootstrap SE without relaxing gates.
     val_max_steps: int = 6000  # Safety limit: reaching it invalidates the entire validation.
     val_seed: int = 20261203
-    validate_every: int = 20
+    validate_every: int = 10
     log_every: int = 10
     checkpoint_every: int = 20
     seed: int = 42
@@ -233,6 +234,8 @@ class Phase1Config:
             raise ValueError("MacroPhi epoch budget and patience must be positive")
         if not 0 <= self.warmup.terminal_target_weight <= 1:
             raise ValueError("Terminal target weight must be in [0, 1]")
+        if not 0.0 <= self.warmup.critic_ema_decay < 1.0:
+            raise ValueError("critic_ema_decay must lie in [0, 1)")
 
     @classmethod
     def tiny(cls) -> "Phase1Config":

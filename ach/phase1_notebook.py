@@ -492,6 +492,7 @@ class _Phase1HFUploader:
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._last_sig: Optional[tuple] = None
+        self._token: Optional[str] = None
 
     def _signature(self) -> tuple:
         return tuple(
@@ -504,7 +505,7 @@ class _Phase1HFUploader:
             sig = self._signature()
             if not sig or sig == self._last_sig:
                 return
-            upload_phase1_bundle(self.cfg, commit_message=commit_message)
+            upload_phase1_bundle(self.cfg, token=self._token, commit_message=commit_message)
             self._last_sig = sig
 
     def _loop(self) -> None:
@@ -515,8 +516,12 @@ class _Phase1HFUploader:
                 print(f"[hf] periodic upload skipped ({type(exc).__name__}: {exc})", flush=True)
 
     def start(self) -> bool:
-        if not self.cfg.hf_repo or not has_hf_token(secret_name=self.cfg.hf_token_secret):
+        if not self.cfg.hf_repo:
             return False
+        tok = resolve_hf_token(secret_name=self.cfg.hf_token_secret)
+        if not tok:
+            return False
+        self._token = tok
         self._thread = threading.Thread(target=self._loop, daemon=True, name="phase1-hf-sync")
         self._thread.start()
         return True

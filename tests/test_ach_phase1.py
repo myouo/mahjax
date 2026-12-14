@@ -1294,3 +1294,22 @@ def test_train_phase1_pipeline_syncs_and_reports_on_value_error(tmp_path, monkey
     with pytest.raises(ValueError, match="below SPS gate"):
         nb.train_phase1_pipeline(cfg, hf_sync=True)
     assert events == ["start", "stop", ("sync", "ACH Phase 1 interrupted sync"), "report"]
+
+
+def test_critic_ema_preserves_frozen_leaves_bit_for_bit():
+    from ach.phase1_trainer import update_critic_ema_params
+
+    mcfg = Phase0Config.tiny().model
+    ref = init_sovereign_next_params(jax.random.PRNGKey(51), mcfg)
+    labels = classify_phase1_param_labels(ref)
+    moved = jax.tree_util.tree_map(
+        lambda x, lbl: (x + jnp.float32(1.0)) if lbl == "critic" else (x + jnp.float32(10.0)),
+        ref,
+        labels,
+    )
+    ema = update_critic_ema_params(ref, moved, labels, decay=0.9)
+    drift = measure_frozen_param_drift(ref, ema)
+    assert drift["policy_max_drift"] == 0.0
+    np.testing.assert_allclose(drift["critic_max_delta"], 0.1, atol=1e-5)
+    with pytest.raises(ValueError, match="critic_ema_decay"):
+        replace(Phase1Config(), warmup=replace(Phase1Config().warmup, critic_ema_decay=1.0))

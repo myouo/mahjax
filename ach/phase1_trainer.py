@@ -106,6 +106,22 @@ def classify_phase1_param_labels(params: Any) -> Any:
     return jax.tree_util.tree_map_with_path(_label, params)
 
 
+def update_critic_ema_params(ema_params: Any, params: Any, param_labels: Any, decay: float) -> Any:
+    """Polyak EMA strictly over trainable critic leaves; frozen leaves stay bit-identical."""
+    d = float(decay)
+    if d <= 0.0:
+        return params
+    d_f32 = jnp.float32(d)
+    one_minus_d = jnp.float32(1.0 - d)
+
+    def _blend(ema_leaf, cur_leaf, lbl):
+        if lbl != "critic":
+            return ema_leaf
+        return (d_f32 * ema_leaf + one_minus_d * cur_leaf).astype(jnp.float32)
+
+    return jax.tree_util.tree_map(_blend, ema_params, params, param_labels)
+
+
 def measure_frozen_param_drift(ref_params: Any, cur_params: Any) -> Dict[str, float]:
     """Verify strictly zero-bit drift on all frozen leaves and non-zero movement on critic leaves."""
     if jax.tree_util.tree_structure(ref_params) != jax.tree_util.tree_structure(cur_params):
@@ -1156,8 +1172,10 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
     w_cfg = cfg.warmup
     model = SovereignNextNet(cfg=model_cfg)
     tx, lr_sched = build_phase1_optimizer(ref_params, w_cfg)
+    param_labels = classify_phase1_param_labels(ref_params)
 
     params = ref_params
+    ema_params = ref_params
     opt_state = tx.init(params)
     start_update = 0
     history: List[Dict[str, float]] = []
@@ -1172,6 +1190,9 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
         env_state = jax.tree_util.tree_map(jnp.asarray, ck["env_state"])
         rollout_rng = jnp.asarray(ck["rollout_rng"])
         params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), ck["params"])
+        ema_params = jax.tree_util.tree_map(
+            lambda x: jnp.asarray(x, dtype=jnp.float32), ck.get("ema_params", ck["params"])
+        )
         opt_state = jax.tree_util.tree_map(lambda x: jnp.asarray(x), ck["opt_state"])
         start_update = int(ck.get("update", 0))
         history = list(ck.get("history", []))
@@ -1408,8 +1429,14 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
         history.append(rec)
         # Release device dataset immediately before selection or the next rollout.
         del dataset
+        ema_params = update_critic_ema_params(ema_params, params, param_labels, w_cfg.critic_ema_decay)
         drift = measure_frozen_param_drift(ref_params, params)
-        if drift["policy_max_drift"] != 0.0 or not np.isfinite(step_m_host["total_loss"]):
+        ema_drift = measure_frozen_param_drift(ref_params, ema_params)
+        if (
+            drift["policy_max_drift"] != 0.0
+            or ema_drift["policy_max_drift"] != 0.0
+            or not np.isfinite(step_m_host["total_loss"])
+        ):
             raise ValueError("Phase 1 frozen parameters drifted or loss became nonfinite")
         if (
             cfg.gate.production
@@ -1417,9 +1444,9 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             and (upd == 1 or upd % w_cfg.validate_every == 0 or upd == w_cfg.num_updates)
         ):
             selection = collect_complete_validation(
-                model_cfg, params, macro_phi_params, loaded_mp_cfg, selection_cfg, seed=w_cfg.val_seed + 1
+                model_cfg, ema_params, macro_phi_params, loaded_mp_cfg, selection_cfg, seed=w_cfg.val_seed + 1
             )
-            sm = evaluate_online_dual_critic_and_gae(model_cfg, params, ref_params, selection, w_cfg)
+            sm = evaluate_online_dual_critic_and_gae(model_cfg, ema_params, ref_params, selection, w_cfg)
             if selection_baseline is None:
                 selection_baseline = collect_complete_validation(
                     model_cfg,
@@ -1443,15 +1470,18 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             ):
                 best_score = score
                 _save_pickle_atomic(
-                    best_path, {"params": jax.device_get(params), "score": score, "update": upd, "signature": signature}
+                    best_path,
+                    {"params": jax.device_get(ema_params), "score": score, "update": upd, "signature": signature},
                 )
             rec["selection_student_ce"] = float(score)
             rec["selection_student_improvement"] = paired["student_ce_improvement"]
+            rec["selection_teacher_improvement"] = paired["teacher_ce_improvement"]
             if verbose:
                 print(
                     f"[Phase1:Selection {upd}] student_ce={score:.6f} "
                     f"improvement={paired['student_ce_improvement']:+.6f} "
-                    f"ci_low={paired['student_ce_improvement_ci_low']:+.6f}",
+                    f"ci_low={paired['student_ce_improvement_ci_low']:+.6f} "
+                    f"tea_imp={paired['teacher_ce_improvement']:+.6f}",
                     flush=True,
                 )
 
@@ -1478,13 +1508,15 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
                     "best_score": best_score,
                     "update": upd,
                     "params": jax.device_get(params),
+                    "ema_params": jax.device_get(ema_params),
                     "opt_state": jax.device_get(opt_state),
                     "history": history,
                 },
             )
             _save_json_atomic(history_path, history)
 
-    assert_fp32_params(params, label="phase1_warmed_params")
+    eval_params = ema_params
+    assert_fp32_params(eval_params, label="phase1_warmed_params")
     del selection_baseline
 
     # ------------------------------------------------------------------
@@ -1495,8 +1527,9 @@ def train_phase1(  # noqa: C901 - ordered training, resume, validation and expor
             best = pickle.load(f)
         if best["signature"] != signature:
             raise ValueError("Selected critic belongs to another training run")
-        params = jax.tree_util.tree_map(jnp.asarray, best["params"])
+        eval_params = jax.tree_util.tree_map(jnp.asarray, best["params"])
         all_metrics["selected_update"] = float(best["update"])
+    params = eval_params
     val_traj = collect_complete_validation(model_cfg, params, macro_phi_params, loaded_mp_cfg, cfg)
     online_metrics = evaluate_online_dual_critic_and_gae(
         model_cfg=model_cfg,
